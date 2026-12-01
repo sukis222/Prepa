@@ -7,6 +7,9 @@ services:
       dockerfile: Dockerfile
     init: true
     environment:
+      BOT_WORKFLOW: ${BOT_WORKFLOW:-tutoring}
+      KNOWLEDGE_ROOT: /app
+      TUTORING_ROUTER: ${TUTORING_ROUTER:-commands}
       TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:?Set TELEGRAM_BOT_TOKEN in .env}
       TELEGRAM_ALLOWED_USER_IDS: ${TELEGRAM_ALLOWED_USER_IDS:?Set TELEGRAM_ALLOWED_USER_IDS in .env}
       LATEX_ENGINE: ${LATEX_ENGINE:-xelatex}
