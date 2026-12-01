@@ -1,0 +1,349 @@
+"""End-to-end domain tests: real orchestrator/tools, fake transport and transactional DB."""
+
+import asyncio
+import base64
+import copy
+import re
+from contextlib import asynccontextmanager
+from unittest.mock import AsyncMock
+
+import pytest
+
+from prepa.agents.orchestrator.router import AgentAction
+from prepa.schemas.tutoring import StoredFile, ToolRequest, ToolResult, Upload
+from prepa.tutoring.catalog import LessonBuilder, LocalCatalog, group
+from prepa.tutoring.orchestrator import Orchestrator, context_files, enqueue
+from prepa.tutoring.repository import Unit, token_hash
+from prepa.tutoring.state import Workspace
+from prepa.tutoring.tools import build_router
+from prepa.tutoring.worker import Worker
+
+
+class MemoryRepository:
+    def __init__(self):
+        self.states, self.invites, self.bindings = {}, {}, {}
+
+    @asynccontextmanager
+    async def transaction(self, teacher):
+        state = Workspace.model_validate(self.states.get(teacher, {}))
+        invites, bindings = copy.deepcopy(self.invites), copy.deepcopy(self.bindings)
+
+        async def invite(token, pupil):
+            for old, identity in list(invites.items()):
+                if identity == (teacher, pupil):
+                    del invites[old]
+            invites[token_hash(token)] = (teacher, pupil)
+
+        async def bind(user, pupil):
+            if user in bindings or (teacher, pupil) in bindings.values():
+                return False
+            bindings[user] = (teacher, pupil)
+            for old, identity in list(invites.items()):
+                if identity == (teacher, pupil):
+                    del invites[old]
+            return True
+
+        yield Unit(state, invite, bind)
+        self.states[teacher] = state.model_dump(mode="json")
+        self.invites, self.bindings = invites, bindings
+
+    async def resolve(self, user):
+        return self.bindings.get(user)
+
+    async def invitation(self, token):
+        return self.invites.get(token_hash(token))
+
+    async def owners(self):
+        return list(self.states)
+
+    def read(self, owner=1):
+        return Workspace.model_validate(self.states[owner])
+
+
+class FakeDocuments:
+    async def render(self, request_id, topic, lesson, homework):
+        return tuple(
+            StoredFile(
+                name=name + ".pdf",
+                content_base64=base64.b64encode(
+                    (
+                        "%PDF "
+                        + " ".join(c.solution if name == "teacher" else c.statement for c in cards)
+                    ).encode()
+                ).decode(),
+                audience="teacher" if name == "teacher" else "student",
+                section=section,
+            )
+            for name, cards, section in (
+                ("student", lesson + homework, "lesson"),
+                ("teacher", lesson + homework, "lesson"),
+            )
+        )
+
+
+def local_bank(tmp_path):
+    (tmp_path / "knowledge").mkdir()
+    directory = tmp_path / "output/topics"
+    directory.mkdir(parents=True)
+    (tmp_path / "knowledge/README.md").write_text(
+        "- 1.1. Гидравлика — [Задачи](../output/topics/task-1-1.tex)\n"
+        "- 1.13. Давление — [Задачи](../output/topics/task-1-13.tex)\n"
+    )
+    body = "\\begin{document}\n" + "\n".join(
+        rf"\BankTask{{id-{i}}}{{Условие {i}, $p_{{{i}}}$.}}{{SECRET-ANSWER-{i}}}" for i in range(6)
+    )
+    (directory / "task-1-1.tex").write_text(body)
+    (directory / "task-1-13.tex").write_text(
+        r"\begin{document}"
+        "\n"
+        r"\BankTask{different}{Different}{SECRET}"
+    )
+    return LocalCatalog(tmp_path)
+
+
+def test_full_teacher_student_flow_survives_reconstruction(tmp_path):
+    async def scenario():
+        repo = MemoryRepository()
+        sent = []
+
+        async def deliver(item):
+            sent.append(item)
+
+        builder = LessonBuilder(local_bank(tmp_path), FakeDocuments())
+        router = build_router(builder)
+        worker = Worker(repo, router, deliver)
+        service = Orchestrator(repo, frozenset({1, 2}), "test_bot", "1.1 Гидравлика")
+        serial = 0
+
+        async def say(user, text, **kwargs):
+            nonlocal serial
+            serial += 1
+            return await service.handle(user, text, event_id=str(serial), **kwargs)
+
+        await say(1, "/start")
+        await say(1, "/student")
+        await say(1, "Андрей")
+        await say(1, "@andrey_test")
+        state = repo.read()
+        pupil = next(iter(state.students.values()))
+        invitation = list(state.outbox.values())[-1].text
+        token = re.search(r"join_([\w-]+)", invitation)[1]
+        assert "заявка" not in (await say(99, "/start join_bad"))
+        assert "Заявка" in await say(10, "/start join_" + token, username="andrey_test")
+        assert (await repo.resolve(10)) is None
+        await say(1, f"/bind {pupil.id} 10")
+        assert await repo.resolve(10) == (1, pupil.id)
+        assert await repo.invitation(token) is None
+        await say(1, "/lesson")
+        await say(1, "1.1")
+        await say(1, "2 2")
+        assert not repo.read().jobs
+        await say(1, "/confirm")
+        job_id = next(iter(repo.read().jobs))
+        # Fresh application objects using serialized state, not any in-process dialog memory.
+        service = Orchestrator(repo, frozenset({1, 2}), "test_bot", "topics")
+        worker = Worker(repo, router, deliver)
+        assert await worker.process(1)
+        lesson = repo.read().jobs[job_id]
+        assert lesson.status == "ready"
+        assert lesson.request.student_context == ""
+        assert not set(lesson.result.lesson_ids) & set(lesson.result.homework_ids)
+        await say(1, f"/send {job_id} {pupil.id}")
+        student_notice = list(repo.read().outbox.values())[-2]
+        assert student_notice.recipient == 10
+        assert all(f.audience == "student" for f in student_notice.files)
+        assert all(
+            b"SECRET" not in base64.b64decode(f.content_base64) for f in student_notice.files
+        )
+        await say(10, "/result " + job_id)
+        assert len(list(repo.read().outbox.values())[-1].files) == 1
+        await say(10, "/hint " + job_id)
+        await say(10, "Не понимаю, с чего начать")
+        hint_job = list(repo.read().jobs.values())[-1]
+        assert all(not t.solution for t in hint_job.request.tasks)
+        await worker.process(1)
+        assert repo.read().jobs[hint_job.id].result.is_stub
+        await say(10, "/submit " + job_id)
+        await say(10, "Моё решение", uploads=(Upload(kind="photo", file_id="telegram-photo"),))
+        await say(10, "/done")
+        submission = list(repo.read().jobs.values())[-1]
+        assert all(t.solution for t in submission.request.tasks)
+        await worker.process(1)
+        assert repo.read().jobs[submission.id].decision == ""
+        await say(1, "/approve " + submission.id)
+        assert repo.read().jobs[submission.id].decision == ""  # Cannot approve a stub grade.
+        await say(1, "Верно 1 из 2. Во второй задаче перепутаны единицы.")
+        await say(1, "/confirm")
+        assert repo.read().jobs[submission.id].teacher_verdict.startswith("Верно")
+        before = len(repo.read().outbox)
+        await say(1, "/approve " + submission.id)
+        assert len(repo.read().outbox) == before + 1  # Only an acknowledgement, no second verdict.
+        await say(1, "/summary " + pupil.id)
+        await say(1, "Преподаватель: сегодня изучали давление.")
+        summary_id = list(repo.read().jobs)[-1]
+        await worker.process(1)
+        assert repo.read().students[pupil.id].journal == []
+        await say(1, "/summary_text " + summary_id)
+        await say(1, "Изучали давление. Решили две задачи. Ошибка в единицах.")
+        await say(1, "Давление: в процессе; требуется повторить единицы.")
+        await say(1, "/confirm_summary " + summary_id)
+        await say(1, "/confirm_summary " + summary_id)
+        assert len(repo.read().students[pupil.id].journal) == 1
+        await say(1, "/context " + pupil.id)
+        exports = list(repo.read().outbox.values())[-1].files
+        assert len(exports) == 2
+        await say(1, "/assessment " + pupil.id)
+        assessment_job = list(repo.read().jobs.values())[-1]
+        assert "единицы" in assessment_job.request.student_context
+        await worker.process(1)
+        await say(1, f"/send {assessment_job.id} {pupil.id}")
+        assert repo.read().jobs[assessment_job.id].published_to == ""
+        # Cross-teacher, student-to-teacher escalation and forged callbacks cannot disclose data.
+        await say(2, "/result " + job_id)
+        assert not list(repo.read(2).outbox.values())[-1].files
+        await say(10, "/approve " + submission.id)
+        assert repo.read().jobs[submission.id].teacher_verdict.startswith("Верно")
+        await say(10, "/context " + pupil.id)
+        assert not list(repo.read().outbox.values())[-1].files
+        while await worker.flush(1):
+            pass
+        assert not repo.read().outbox
+        assert any(n.recipient == 10 and "Верно 1" in n.text for n in sent)
+
+    asyncio.run(scenario())
+
+
+def test_catalog_and_split_guards(tmp_path):
+    catalog = local_bank(tmp_path)
+    assert len(catalog.candidates("1.1")) == 6  # Must not accidentally include 1.13.
+    assert len(catalog.candidates("давление")) == 1
+    with pytest.raises(ValueError):
+        catalog.candidates("неизвестная тема")
+    builder = LessonBuilder(catalog, FakeDocuments())
+    with pytest.raises(ValueError, match="6 уникальных"):
+        asyncio.run(builder(ToolRequest(request_id="test", topic="1.1", lesson_count=5)))
+    with pytest.raises(ValueError, match="контекст"):
+        asyncio.run(builder(ToolRequest(request_id="test", student_context="secret")))
+    result = asyncio.run(
+        builder(ToolRequest(request_id="test", topic="1.1", lesson_count=1, homework_count=0))
+    )
+    assert not result.homework_ids
+    assert ToolResult.model_validate_json(result.model_dump_json()) == result
+    assert group(r" {a {b} \{x\} % } ignored" + "\n c}tail", 0)[0].endswith("c")
+    for value in ("bad", "{unfinished"):
+        with pytest.raises(ValueError):
+            group(value, 0)
+
+
+def test_job_lease_errors_retry_and_fencing():
+    async def scenario():
+        repo = MemoryRepository()
+        tool = AsyncMock(side_effect=RuntimeError("secret"))
+        worker = Worker(repo, build_router(tool), AsyncMock())
+        async with repo.transaction(1) as unit:
+            job = enqueue(unit.state, 1, AgentAction.BUILD_LESSON, topic="test")
+        await worker.process(1)
+        assert repo.read().jobs[job.id].status == "failed"
+        assert "secret" not in repo.read().jobs[job.id].error
+        service = Orchestrator(repo, None, "bot", "topics")
+        await service.handle(1, "/retry " + job.id, event_id="retry")
+
+        async def stale(request):
+            async with repo.transaction(1) as unit:
+                unit.state.jobs[job.id].token = "new-owner"
+            return ToolResult(text="stale")
+
+        worker.router = build_router(stale)
+        await worker.process(1)
+        assert repo.read().jobs[job.id].result is None
+        async with repo.transaction(1) as unit:
+            unit.state.jobs[job.id].lease_until = 0
+            unit.state.jobs[job.id].attempts = 3
+        assert not await worker.process(1)
+        assert repo.read().jobs[job.id].status == "failed"
+        worker.teacher_ids = frozenset({2})
+        assert not await worker.process(1)
+        assert not await worker.flush(1)
+        worker.teacher_ids = None
+        worker.deliver.side_effect = RuntimeError("Telegram unavailable")
+        assert await worker.flush(1)
+        assert repo.read().outbox
+        assert list(repo.read().outbox.values())[0].attempts == 1
+
+    asyncio.run(scenario())
+
+
+def test_event_idempotency_and_input_validation():
+    async def scenario():
+        repo = MemoryRepository()
+        service = Orchestrator(repo, frozenset({1}), "bot", "topics")
+        assert "приглашение" in await service.handle(2, "/start", event_id="1")
+        assert "длинный" in await service.handle(1, "a" * 100001, event_id="2")
+        await service.handle(1, "/start", event_id="3")
+        await service.handle(1, "/start", event_id="3")
+        assert len(repo.read().outbox) == 1
+        for i, text in enumerate(
+            [
+                "/student",
+                "",
+                "/cancel",
+                "/student",
+                "name",
+                "bad?",
+                "-",
+                "/students",
+                "/topics",
+                "/history",
+                "/lesson",
+                "a" * 201,
+                "1.1",
+                "x y",
+                "0 0",
+                "1",
+                "2 0",
+                "wrong",
+                "/cancel",
+            ]
+        ):
+            await service.handle(1, text, event_id="i" + str(i))
+        assert not repo.read().jobs
+        pupil = next(iter(repo.read().students.values()))
+        assert len(context_files(pupil)) == 2
+
+    asyncio.run(scenario())
+
+
+def test_queue_order_survives_jsonb_key_reordering():
+    asyncio.run(_queue_order())
+
+
+async def _queue_order():
+    repository = MemoryRepository()
+    async with repository.transaction(1) as unit:
+        first = enqueue(unit.state, 1, AgentAction.GIVE_HINT, work="first")
+        second = enqueue(unit.state, 1, AgentAction.GIVE_HINT, work="second")
+        first.created_at, second.created_at = 1, 2
+        unit.state.jobs = {second.id: second, first.id: first}
+    coach = AsyncMock(return_value=ToolResult(text="Think about pressure", is_stub=True))
+    worker = Worker(repository, build_router(AsyncMock(), coach=coach), AsyncMock())
+    assert await worker.process(1)
+    assert coach.call_args.args[0].work == "first"
+    assert repository.read().jobs[second.id].status == "queued"
+
+
+def test_other_tools_are_explicit_stubs():
+    async def check():
+        router = build_router(AsyncMock())
+        request = ToolRequest(request_id="stub-check")
+        for action in (
+            AgentAction.CHECK_HOMEWORK,
+            AgentAction.GIVE_HINT,
+            AgentAction.BUILD_ASSESSMENT,
+            AgentAction.SUMMARIZE_LESSON,
+        ):
+            result = await router.dispatch(action, request)
+            assert result.is_stub
+            assert "ЗАГЛУШКА" in result.text
+            assert not result.files
+
+    asyncio.run(check())

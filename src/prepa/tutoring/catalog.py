@@ -1,0 +1,255 @@
+"""Read the manually maintained local catalogue; no website fetches or generated tasks."""
+
+import asyncio
+import base64
+import hashlib
+import re
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Protocol
+
+from prepa.documents.latex import LatexDocuments, escape_text
+from prepa.schemas.tutoring import StoredFile, TaskCard, ToolRequest, ToolResult
+
+
+@dataclass(frozen=True)
+class Card:
+    id: str
+    statement: str
+    solution: str
+    directory: Path
+    intro: str = ""
+
+
+def group(text: str, start: int) -> tuple[str, int]:
+    """Balanced TeX group, respecting escaped braces and line comments."""
+    while start < len(text) and text[start].isspace():
+        start += 1
+    if start >= len(text) or text[start] != "{":
+        raise ValueError("Повреждена карточка в локальном банке")
+    begin, depth, i = start + 1, 1, start + 1
+    while i < len(text):
+        char = text[i]
+        if char == "\\":
+            i += 2
+            continue
+        if char == "%":
+            end = text.find("\n", i)
+            i = len(text) if end < 0 else end + 1
+            continue
+        depth += (char == "{") - (char == "}")
+        if depth == 0:
+            return text[begin:i], i + 1
+        i += 1
+    raise ValueError("Незакрытая карточка в локальном банке")
+
+
+class LocalCatalog:
+    def __init__(self, root: Path):
+        self.root = root.resolve()
+        self.index = self.root / "knowledge/README.md"
+
+    def topics(self) -> list[tuple[str, Path]]:
+        result = []
+        parents: dict[str, str] = {}
+        for line in self.index.read_text().splitlines():
+            title = re.match(r"\s*-\s+(\d+(?:\.\d+)*)\.\s+(.+?)(?: —|$)", line)
+            prefix = ""
+            if title:
+                code, label = title.groups()
+                parents[code] = re.sub(r"\([^)]*\)", "", label).strip()
+                bits = code.split(".")
+                prefix = (
+                    code
+                    + " "
+                    + " / ".join(
+                        parents.get(".".join(bits[:n]), "") for n in range(1, len(bits) + 1)
+                    )
+                )
+            for target in re.findall(r"\]\(([^)]+/task-[^)]+\.tex)\)", line):
+                path = (self.index.parent / target).resolve()
+                if path.is_relative_to(self.root / "output") and path.is_file():
+                    result.append((prefix or re.sub(r"\[([^]]+)\]\([^)]*\)", r"\1", line), path))
+        return result
+
+    def candidates(self, query: str) -> tuple[Card, ...]:
+        query = query.casefold().strip()
+        aliases = {
+            "гидравлика": "давлен",
+            "гидромеханика": "жидкост",
+            "гидростатика": "жидкост",
+            "кинематика": "движен",
+            "термодинамика": "термодинамик",
+        }
+        words = re.findall(r"[а-яёa-z0-9.]+", aliases.get(query, query))
+        entries = self.topics()
+        exam = re.fullmatch(r"(?:егэ|задание|№)\s*(\d{1,2})", query)
+        if exam:
+            target = self.root / "output/fipi-physics" / f"task-{int(exam[1]):02}.tex"
+            paths = [path for _, path in entries if path == target]
+        elif re.fullmatch(r"\d+(?:\.\d+)+", query):
+            paths = [
+                path
+                for _, path in entries
+                if path.parent.name == "topics"
+                and (
+                    path.stem.removeprefix("task-").replace("-", ".") == query
+                    or path.stem.removeprefix("task-").replace("-", ".").startswith(query + ".")
+                )
+            ]
+        else:
+            paths = [
+                path
+                for title, path in entries
+                if words and all(word in title.casefold() for word in words)
+            ]
+        if not paths:
+            raise ValueError("Тема не найдена в ручном каталоге. /topics — доступные темы и коды.")
+        cards: dict[str, Card] = {}
+        hashes: set[str] = set()
+        for path in dict.fromkeys(paths):
+            text = path.read_text().split(r"\begin{document}", 1)[-1]
+            intro = re.split(r"(?m)^\s*\\BankTask\s*(?=\{)", text, maxsplit=1)[0]
+            # A standalone BankTask call, never its macro definition or a comment.
+            for match in re.finditer(r"(?m)^\s*\\BankTask\s*(?=\{)", text):
+                identifier, end = group(text, match.end())
+                statement, end = group(text, end)
+                solution, _ = group(text, end)
+                digest = hashlib.sha256(" ".join(statement.split()).encode()).hexdigest()
+                if identifier not in cards and digest not in hashes:
+                    cards[identifier] = Card(identifier, statement, solution, path.parent, intro)
+                    hashes.add(digest)
+        return tuple(cards.values())
+
+
+class Renderer(Protocol):
+    async def render(
+        self, request_id: str, topic: str, lesson: tuple[Card, ...], homework: tuple[Card, ...]
+    ) -> tuple[StoredFile, ...]: ...
+
+
+class BankDocuments(LatexDocuments):
+    """Compile reviewed repository TeX only. User/model text is always escaped."""
+
+    def __init__(self, root: Path, *, engine: str = "xelatex", output_dir: str = "output/pdf"):
+        super().__init__(engine=engine, output_dir=output_dir)
+        self.root = root.resolve()
+        self.assets: dict[str, bytes] = {}
+
+    def _write_source(self, source: str, preparation_id: str, version: int, name: str) -> Path:
+        directory = super()._write_source(source, preparation_id, version, name)
+        for filename, content in self.assets.items():
+            (directory / filename).write_bytes(content)
+        return directory
+
+    def relocate(self, text: str, directory: Path) -> str:
+        def replace(match: re.Match[str]) -> str:
+            path = (directory / match[2]).resolve()
+            if (
+                not path.is_relative_to(self.root / "output")
+                or path.suffix.lower() not in (".png", ".jpg", ".jpeg", ".pdf")
+                or not path.is_file()
+                or path.stat().st_size > 10_000_000
+            ):
+                raise ValueError("Недоступен рисунок локальной задачи")
+            content = path.read_bytes()
+            name = "asset-" + hashlib.sha256(content).hexdigest()[:20] + path.suffix.lower()
+            self.assets[name] = content
+            return match[1] + "{" + name + "}"
+
+        return re.sub(r"(\\includegraphics(?:\[[^]]*\])?)\{([^}]+)\}", replace, text)
+
+    async def render(
+        self, request_id: str, topic: str, lesson: tuple[Card, ...], homework: tuple[Card, ...]
+    ) -> tuple[StoredFile, ...]:
+        style = self.root / "knowledge/physics/tex"
+        self.assets = {"physics-textbook.sty": (style / "physics-textbook.sty").read_bytes()}
+        self.assets.update({p.name: p.read_bytes() for p in (style / "fonts").glob("*.otf")})
+        preamble = (
+            r"\documentclass[12pt,a4paper]{article}"
+            "\n"
+            r"\usepackage{physics-textbook,graphicx,needspace}"
+            "\n"
+            r"\usetikzlibrary{decorations.pathmorphing,arrows.meta,patterns,calc}"
+            "\n"
+            r"\begin{document}"
+            "\n"
+        )
+        files = []
+        parts = [
+            ("student", "Занятие и ДЗ", lesson + homework, False),
+            ("teacher", "Для преподавателя: занятие и ДЗ", lesson + homework, True),
+        ]
+        for name, title, cards, answers in parts:
+            if not cards:
+                continue
+            body = [r"\section*{" + escape_text(title + ": " + topic) + "}"]
+            if answers:
+                body.append(
+                    escape_text("Решения из ручного банка требуют проверки преподавателем.")
+                )
+            body.append(r"\section*{Занятие}")
+            introduced: set[str] = set()
+            for number, card in enumerate(cards, 1):
+                if card.intro not in introduced and card.intro.strip():
+                    body.append(self.relocate(card.intro, card.directory))
+                    introduced.add(card.intro)
+                if number == len(lesson) + 1:
+                    body.append(r"\section*{Домашнее задание}")
+                displayed = number - len(lesson) if number > len(lesson) else number
+                body.append(
+                    r"\par\medskip\noindent\textbf{"
+                    + str(displayed)
+                    + ".} "
+                    + self.relocate(card.statement, card.directory)
+                )
+                if answers:
+                    body.append(self.relocate(card.solution, card.directory))
+                else:
+                    body.append(r"\par\vspace{15mm}")
+            pdf = await self._compile(
+                preamble + "\n".join(body) + r"\end{document}", request_id, 1, name
+            )
+            files.append(
+                StoredFile(
+                    name=pdf.name,
+                    content_base64=base64.b64encode(pdf.content).decode(),
+                    audience="teacher" if answers else "student",
+                    section="lesson",
+                )
+            )
+        return tuple(files)
+
+
+class LessonBuilder:
+    def __init__(self, catalog: LocalCatalog, renderer: Renderer):
+        self.catalog, self.renderer = catalog, renderer
+
+    async def __call__(self, request: ToolRequest) -> ToolResult:
+        if request.student_context:
+            raise ValueError("Составление занятия не принимает контекст ученика")
+        candidates = await asyncio.to_thread(self.catalog.candidates, request.topic)
+        count = request.lesson_count + request.homework_count
+        if len(candidates) < count:
+            raise ValueError(
+                f"В ручной базе {len(candidates)} уникальных задач; нужно {count}. "
+                "Уменьшите количество или расширьте тему."
+            )
+        lesson = candidates[: request.lesson_count]
+        homework = candidates[request.lesson_count : count]
+        files = await self.renderer.render(request.request_id, request.topic, lesson, homework)
+        return ToolResult(
+            text=f"Занятие: {len(lesson)} задач. ДЗ: {len(homework)} задач. "
+            "Подбор из ручной базы без контекста ученика; решения — только преподавателю.",
+            files=files,
+            lesson_ids=tuple(c.id for c in lesson),
+            homework_ids=tuple(c.id for c in homework),
+            lesson_tasks=tuple(
+                TaskCard(id=c.id, statement=c.intro + "\n" + c.statement, solution=c.solution)
+                for c in lesson
+            ),
+            homework_tasks=tuple(
+                TaskCard(id=c.id, statement=c.intro + "\n" + c.statement, solution=c.solution)
+                for c in homework
+            ),
+        )

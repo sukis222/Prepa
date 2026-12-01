@@ -1,0 +1,57 @@
+"""Public contracts for the tutoring workflow; no transport or provider credentials."""
+
+from typing import Annotated, Literal
+
+from pydantic import Field
+
+from prepa.schemas.content import Contract
+
+Short = Annotated[str, Field(min_length=1, max_length=4000)]
+
+
+class Upload(Contract):
+    kind: Literal["photo", "document", "audio", "voice"]
+    file_id: Annotated[str, Field(min_length=1, max_length=500)]
+    name: str = ""
+
+
+class TaskCard(Contract):
+    id: str
+    statement: str
+    solution: str = ""
+
+
+class ToolRequest(Contract):
+    request_id: str
+    topic: str = ""
+    lesson_count: Annotated[int, Field(ge=1, le=30)] = 10
+    homework_count: Annotated[int, Field(ge=0, le=20)] = 5
+    # Only tools that need it receive context. Lesson creation always receives "".
+    student_context: Annotated[str, Field(max_length=6000)] = ""
+    task_ids: tuple[str, ...] = ()
+    tasks: tuple[TaskCard, ...] = ()
+    work: Annotated[str, Field(max_length=100000)] = ""
+    uploads: Annotated[tuple[Upload, ...], Field(max_length=10)] = ()
+
+
+class StoredFile(Contract):
+    name: str
+    content_base64: str
+    audience: Literal["student", "teacher"] = "student"
+    section: Literal["lesson", "homework", "assessment", "context"] = "lesson"
+
+
+class ToolResult(Contract):
+    text: Short
+    is_stub: bool = False
+    files: tuple[StoredFile, ...] = ()
+    lesson_ids: tuple[str, ...] = ()
+    homework_ids: tuple[str, ...] = ()
+    lesson_tasks: tuple[TaskCard, ...] = ()
+    homework_tasks: tuple[TaskCard, ...] = ()
+    summary: str = ""
+    compact: Annotated[str, Field(max_length=6000)] = ""
+
+
+class Intent(Contract):
+    action: Literal["lesson", "assessment", "summary", "hint", "submit", "help"]
