@@ -15,7 +15,9 @@ DEFAULT_MODEL = "dots-studio/dots-3-note-preview:free"
 BASE_URL = "https://openrouter.ai/api/v1"
 # Provider slugs and USD per million input/output tokens used in the tutoring experiments.
 _SONNET_SUMMARY_MODEL = "anthropic/claude-sonnet-4.6"
+_LOW_EFFORT_SUMMARY_MODEL = "openai/gpt-6.1-terra"
 _SUMMARY_ROUTES = {
+    _LOW_EFFORT_SUMMARY_MODEL: (("google-vertex/global",), 1.0, 5.0),
     "openai/gpt-4.1-mini": (("azure", "openai"), 0.40, 1.60),
     "openai/gpt-4.1": (("azure", "openai"), 2.00, 8.00),
     _SONNET_SUMMARY_MODEL: (("amazon-bedrock/global", "anthropic", "azure/global"), 3.00, 15.00),
@@ -94,6 +96,11 @@ class TutoringSummarySettings(OpenRouterSettings):
     max_completion_price: ClassVar[float] = 3.00
     max_tokens: int = field(default=256, init=False)
     reasoning: str = field(default="default", init=False)
+
+    def __post_init__(self) -> None:
+        if self.model == _LOW_EFFORT_SUMMARY_MODEL:
+            object.__setattr__(self, "max_tokens", 1024)
+        super().__post_init__()
 
     def _validate_model(self) -> None:
         if not re.fullmatch(
@@ -205,10 +212,24 @@ class OpenRouterLLM:
     async def generate(
         self, *, system_prompt: str, user_prompt: str, response_schema: dict[str, Any]
     ) -> dict[str, Any]:
-        # Keep the exact contract visible to the model as well as the native provider.
-        # strict=False endpoints can return valid JSON with an incorrect object shape.
-        # This schema is trusted application data, never a pupil/material instruction.
-        schema_text = json.dumps(response_schema, ensure_ascii=False)
+        paid_summary = isinstance(self.settings, TutoringSummarySettings)
+        low_effort = paid_summary and self.settings.model == _LOW_EFFORT_SUMMARY_MODEL
+        native_schema = response_schema
+        if (
+            paid_summary
+            and (low_effort or self.settings.model == _SONNET_SUMMARY_MODEL)
+            and response_schema.get("title") == "QuoteSelection"
+        ):
+            # These endpoints accept an integer array. QuoteSelection enforces all ID constraints.
+            native_schema = deepcopy(response_schema)
+            selected = native_schema["properties"]["selected"]
+            selected.pop("maxItems", None)
+            selected.pop("uniqueItems", None)
+            selected["items"].pop("minimum", None)
+        # The low-effort profile used the portable schema in both places in the measured requests.
+        schema_text = json.dumps(
+            native_schema if low_effort else response_schema, ensure_ascii=False
+        )
         instruction = (
             system_prompt
             + "\nТочная JSON Schema результата (объект без Markdown и обёрток):\n"
@@ -216,22 +237,13 @@ class OpenRouterLLM:
         )
         if len(instruction) + len(user_prompt) > 300_000:
             raise LLMError("input_too_large")
-        paid_summary = isinstance(self.settings, TutoringSummarySettings)
         if paid_summary:
             await self.check_model()
-        native_schema = response_schema
-        if (
-            paid_summary
-            and self.settings.model == _SONNET_SUMMARY_MODEL
-            and response_schema.get("title") == "QuoteSelection"
-        ):
-            # This route accepts the array shape. Keep all constraints in the system prompt
-            # above and in QuoteSelection, which validates the returned IDs locally.
-            native_schema = deepcopy(response_schema)
-            selected = native_schema["properties"]["selected"]
-            selected.pop("maxItems", None)
-            selected.pop("uniqueItems", None)
-            selected["items"].pop("minimum", None)
+        sampling: dict[str, Any] = {"temperature": 0.2}
+        if low_effort:
+            sampling = {"reasoning": {"effort": "low"}}
+        elif self.settings.reasoning == "off":
+            sampling["reasoning"] = {"enabled": False}
         result = await self._request(
             "POST",
             "/chat/completions",
@@ -243,8 +255,7 @@ class OpenRouterLLM:
                     {"role": "user", "content": user_prompt},
                 ],
                 "max_tokens": self.settings.max_tokens,
-                "temperature": 0.2,
-                **({"reasoning": {"enabled": False}} if self.settings.reasoning == "off" else {}),
+                **sampling,
                 "provider": self._provider_options(),
                 "response_format": {
                     "type": "json_schema",

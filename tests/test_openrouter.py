@@ -9,7 +9,8 @@ import pytest
 
 from prepa.llm import LLMError, OpenRouterLLM, OpenRouterSettings
 from prepa.llm.openrouter import DEFAULT_MODEL, TutoringSummarySettings
-from prepa.tutoring.summary import QuoteSelection
+from prepa.schemas.tutoring import ToolRequest
+from prepa.tutoring.summary import QuoteSelection, TutorSummarizer
 
 
 def run(coro):
@@ -319,6 +320,13 @@ def test_reasoning_off_is_explicit_and_supported(monkeypatch):
     ("identifier", "expected_route"),
     [
         (
+            "openai/gpt-6.1-terra",
+            {
+                "only": ["google-vertex/global"],
+                "max_price": {"prompt": 1.0, "completion": 5.0, "request": 0},
+            },
+        ),
+        (
             "benchmark/confirmed-model",
             {"max_price": {"prompt": 1.2, "completion": 3.0, "request": 0}},
         ),
@@ -357,6 +365,8 @@ def test_paid_quote_model_uses_its_own_policy_and_exact_wire_format(
     requests = []
     schema = QuoteSelection.model_json_schema()
     wire_prices = expected_route["max_price"]
+    low_effort = identifier == "openai/gpt-6.1-terra"
+    assert settings.max_tokens == (1024 if low_effort else 256)
 
     def handler(request):
         requests.append(request)
@@ -373,17 +383,19 @@ def test_paid_quote_model_uses_its_own_policy_and_exact_wire_format(
                 ),
             )
         body = json.loads(request.content)
-        assert body["model"] == identifier and body["max_tokens"] == 256
+        assert body["model"] == identifier and body["max_tokens"] == settings.max_tokens
         assert body["provider"] == {
             "require_parameters": True,
             "sort": "price",
             "allow_fallbacks": False,
             **expected_route,
         }
-        assert body["temperature"] == 0.2 and "reasoning" not in body
-        assert body["messages"][0]["content"].endswith(json.dumps(schema, ensure_ascii=False))
+        if low_effort:
+            assert body["reasoning"] == {"effort": "low"} and "temperature" not in body
+        else:
+            assert body["temperature"] == 0.2 and "reasoning" not in body
         native = body["response_format"]["json_schema"]["schema"]
-        if identifier == "anthropic/claude-sonnet-4.6":
+        if low_effort or identifier == "anthropic/claude-sonnet-4.6":
             assert native == {
                 **schema,
                 "properties": {
@@ -392,6 +404,10 @@ def test_paid_quote_model_uses_its_own_policy_and_exact_wire_format(
             }
         else:
             assert native == schema
+        visible_schema = native if low_effort else schema
+        assert body["messages"][0]["content"].endswith(
+            json.dumps(visible_schema, ensure_ascii=False)
+        )
         assert "test-secret" not in request.content.decode()
         return httpx.Response(
             200,
@@ -415,6 +431,7 @@ def test_paid_quote_model_uses_its_own_policy_and_exact_wire_format(
 @pytest.mark.parametrize(
     ("identifier", "pricing"),
     [
+        ("openai/gpt-6.1-terra", {"prompt": "0.00000101", "completion": "0"}),
         ("benchmark/confirmed-model", {"prompt": "0.00000121", "completion": "0"}),
         ("benchmark/confirmed-model", {"prompt": "0", "completion": "0.00000301"}),
         ("benchmark/confirmed-model", {"prompt": "0", "completion": "0", "request": "0.01"}),
@@ -443,3 +460,41 @@ def test_paid_summary_rejects_price_before_sending_quotes(identifier, pricing):
 def test_paid_summary_requires_a_concrete_provider_and_model(model):
     with pytest.raises(ValueError, match="точный ID"):
         TutoringSummarySettings("key", model)
+
+
+@pytest.mark.parametrize("selected", [[2], [2, 2]])
+def test_recent_summary_profile_validates_student_quote_ids(selected):
+    model = "openai/gpt-6.1-terra"
+    distraction = "Я открыл синюю тетрадь на столе."
+    calculation = "Поделил путь на время и получил скорость."
+
+    def handler(request):
+        if request.method == "GET":
+            return httpx.Response(200, json=catalog(id=model))
+        body = json.loads(request.content)
+        assert json.loads(body["messages"][1]["content"]) == {
+            "candidates": [{"id": 1, "quote": distraction}, {"id": 2, "quote": calculation}]
+        }
+        message = {"content": json.dumps({"selected": selected})}
+        return httpx.Response(
+            200, json={"choices": [{"finish_reason": "stop", "message": message}]}
+        )
+
+    settings = TutoringSummarySettings("test-secret", model)
+    llm = OpenRouterLLM(settings, http=httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    result = run(
+        TutorSummarizer(llm)(
+            ToolRequest(
+                request_id="physics",
+                work=f"Ученик: {distraction}\nУченик: {calculation}",
+                student_context="Пройдено: механика",
+            )
+        )
+    )
+    run(llm.aclose())
+    if selected == [2]:
+        assert result.summary == f"Ученик: «{calculation}»" and "отобранным моделью" in result.text
+    else:
+        assert result.summary.splitlines() == [f"Ученик: «{q}»" for q in (distraction, calculation)]
+        assert "Модель не вернула проверенный итог" in result.text
+    assert result.compact == "Пройдено: механика"
