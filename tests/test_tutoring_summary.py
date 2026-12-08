@@ -156,11 +156,15 @@ def test_invalid_quote_selection_preserves_offline_draft(reply):
     assert "Модель не вернула" in online.text
 
 
-def test_empty_selection_falls_back_explicitly():
+def test_model_abstention_keeps_administrative_quotes_and_teacher_claims_out_of_profile():
     llm = ScriptedLLM({"selected": []})
-    result = run(TEACHER + "\n" + STUDENT, llm=llm)
-    assert llm.candidates == [{"id": 1, "quote": QUOTE}]
-    assert "Модель не выбрала" in result.text and QUOTE in result.summary
+    old = "Пройдено: механика\nТрудности: единицы измерения"
+    quotes = ["Я не могу включить микрофон.", "Переложил тетрадь на край стола."]
+    result = run(TEACHER + "\n" + "\n".join("Ученик: " + q for q in quotes), context=old, llm=llm)
+    assert [c["quote"] for c in llm.candidates] == quotes
+    assert "Модель не нашла" in result.text and "Недостаточно данных" in result.summary
+    assert all(quote not in result.summary for quote in quotes)
+    assert "закон Ома" not in result.summary and result.compact == old
 
 
 def test_takes_selected_ids_in_transcript_order_and_retains_late_correction():
@@ -187,7 +191,7 @@ def test_long_input_samples_bounded_candidates_from_whole_session():
     lines = [f"Ток равен {i} амперам." for i in range(100)]
     llm = ScriptedLLM({"selected": [1]})
     online = run("\n".join("Ученик: " + q for q in lines), llm=llm)
-    assert len(llm.candidates) == 32
+    assert len(llm.candidates) == 48
     assert llm.candidates[0]["quote"] == lines[0] and llm.candidates[-1]["quote"] == lines[-1]
     assert online.summary == f"Ученик: «{lines[0]}»"
 

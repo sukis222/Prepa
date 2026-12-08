@@ -4,7 +4,7 @@ import asyncio
 import base64
 import logging
 import os
-from contextlib import suppress
+from contextlib import AsyncExitStack, suppress
 from io import BytesIO
 from pathlib import Path
 
@@ -19,6 +19,7 @@ from aiogram.types import (
 
 from prepa.bot.settings import Settings
 from prepa.llm import OpenRouterLLM, OpenRouterSettings
+from prepa.llm.openrouter import TutoringSummarySettings
 from prepa.schemas.tutoring import ToolRequest, ToolResult, Upload
 from prepa.tutoring.assessment import AssessmentBuilder
 from prepa.tutoring.catalog import BankDocuments, LessonBuilder, LocalCatalog
@@ -168,8 +169,26 @@ async def run(settings: Settings) -> None:
     repository = PostgresWorkflow(settings.database_url)
     classify_intent = os.environ.get("TUTORING_ROUTER") == "llm"
     model_summary = os.environ.get("TUTORING_SUMMARIZER", "local") == "openrouter"
-    llm = OpenRouterLLM(OpenRouterSettings.from_env()) if classify_intent or model_summary else None
-    async with Bot(settings.token) as bot:
+    dedicated_summary = model_summary and bool(
+        os.environ.get("TUTORING_SUMMARIZER_MODEL", "").strip()
+    )
+    async with Bot(settings.token) as bot, AsyncExitStack() as cleanup:
+        llm = None
+        if classify_intent or (model_summary and not dedicated_summary):
+            llm = OpenRouterLLM(OpenRouterSettings.from_env())
+            cleanup.push_async_callback(llm.aclose)
+        summary_llm = llm if model_summary else None
+        if dedicated_summary:
+            try:
+                summary_config = TutoringSummarySettings.from_env()
+            except ValueError:
+                logger.warning(
+                    "Invalid dedicated summary configuration; using local quote selection"
+                )
+                summary_llm = None
+            else:
+                summary_llm = OpenRouterLLM(summary_config)
+                cleanup.push_async_callback(summary_llm.aclose)
         account = await bot.get_me()
         service = Orchestrator(
             repository,
@@ -179,7 +198,7 @@ async def run(settings: Settings) -> None:
             llm if classify_intent else None,
         )
         documents = BankDocuments(root, engine=os.environ.get("LATEX_ENGINE", "xelatex"))
-        summarizer = TutorSummarizer(llm if model_summary else None)
+        summarizer = TutorSummarizer(summary_llm)
 
         async def summary_job(request: ToolRequest) -> ToolResult:
             return await summarize_transcript(bot, summarizer, request)
@@ -209,5 +228,3 @@ async def run(settings: Settings) -> None:
             for task in (jobs, outbox):
                 with suppress(asyncio.CancelledError):
                     await task
-            if llm:
-                await llm.aclose()

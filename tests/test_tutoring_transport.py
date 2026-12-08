@@ -141,7 +141,8 @@ def test_pg_transaction_and_lookups(monkeypatch):
 
 @pytest.mark.parametrize("use_router", [False, True])
 @pytest.mark.parametrize("use_summarizer", [False, True])
-def test_startup_shutdown(monkeypatch, use_router, use_summarizer):
+@pytest.mark.parametrize("dedicated", ["", "benchmark/confirmed-model", "openrouter/auto"])
+def test_startup_shutdown(monkeypatch, use_router, use_summarizer, dedicated):
     async def scenario():
         bot = AsyncMock()
         bot.get_me.return_value = SimpleNamespace(username="bot")
@@ -160,9 +161,20 @@ def test_startup_shutdown(monkeypatch, use_router, use_summarizer):
         llm = SimpleNamespace(
             aclose=AsyncMock(), generate=AsyncMock(return_value={"selected": [1]})
         )
-        llm_factory = MagicMock(return_value=llm)
+        paid = SimpleNamespace(
+            aclose=AsyncMock(), generate=AsyncMock(return_value={"selected": [1]})
+        )
+        monkeypatch.setenv("OPENROUTER_API_KEY", "fixture")
+        monkeypatch.delenv("OPENROUTER_MODEL", raising=False)
+        monkeypatch.delenv("TUTORING_SUMMARIZER_MODEL", raising=False)
+        if dedicated:
+            monkeypatch.setenv("TUTORING_SUMMARIZER_MODEL", dedicated)
+        llm_factory = MagicMock(
+            side_effect=lambda config: (
+                paid if isinstance(config, telegram.TutoringSummarySettings) else llm
+            )
+        )
         monkeypatch.setattr(telegram, "OpenRouterLLM", llm_factory)
-        monkeypatch.setattr(telegram.OpenRouterSettings, "from_env", lambda: None)
         monkeypatch.setenv("TUTORING_ROUTER", "llm" if use_router else "commands")
         monkeypatch.delenv("TUTORING_SUMMARIZER", raising=False)
         if use_summarizer:
@@ -175,14 +187,23 @@ def test_startup_shutdown(monkeypatch, use_router, use_summarizer):
                 ToolRequest(request_id="job", work="Ученик: Я путаю единицы давления."),
             )
             assert "«Я путаю единицы давления.»" in response.summary
-            assert ("отобранным моделью" in response.text) == use_summarizer
+            assert ("отобранным моделью" in response.text) == (
+                use_summarizer and dedicated != "openrouter/auto"
+            )
 
         dispatcher.start_polling.side_effect = submit_summary
         await telegram.run(SimpleNamespace(database_url="unused", token="token", teacher_ids=None))
         dispatcher.start_polling.assert_awaited_once()
         assert create_router.call_args.args[0].llm is (llm if use_router else None)
-        assert llm.generate.await_count == int(use_summarizer)
-        assert llm_factory.call_count == llm.aclose.await_count == int(use_router or use_summarizer)
+        assert llm.generate.await_count == int(use_summarizer and not dedicated)
+        assert paid.generate.await_count == int(
+            use_summarizer and dedicated == "benchmark/confirmed-model"
+        )
+        assert llm.aclose.await_count == int(use_router or (use_summarizer and not dedicated))
+        assert paid.aclose.await_count == int(
+            use_summarizer and dedicated == "benchmark/confirmed-model"
+        )
+        assert llm_factory.call_count == paid.aclose.await_count + llm.aclose.await_count
 
     asyncio.run(scenario())
 

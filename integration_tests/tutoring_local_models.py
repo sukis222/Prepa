@@ -2,6 +2,7 @@
 
 import argparse
 import asyncio
+import hashlib
 import json
 import subprocess
 import time
@@ -65,9 +66,36 @@ EXPECTED_QUOTES = {
 }
 
 
+def scores(case, quotes):
+    targets, forbidden = set(case["targets"]), set(case["forbidden"])
+    found, wrong = targets & quotes, forbidden & quotes
+    return {
+        "targets_hit": len(found),
+        "targets_total": len(targets),
+        "forbidden_hits": sorted(wrong),
+        "all_required": targets == found,
+        "strict": targets == found and not wrong,
+    }
+
+
+def displayed_scores(case, result):
+    text = result.summary or ""
+    quoted = {
+        line.removeprefix("Ученик: «").removesuffix("»")
+        for line in text.splitlines()
+        if line.startswith("Ученик: «") and line.endswith("»")
+    }
+    score = scores(case, quoted)
+    if not case["targets"]:
+        # Also require a genuine abstention for the logistics-only transcript.
+        score["strict"] &= not quoted and "Недостаточно данных" in text
+        score["strict"] &= result.compact == case.get("context", "")
+    return score
+
+
 class LocalQwen:
-    def __init__(self, args, variant, case):
-        self.case = case
+    def __init__(self, args, variant, case, targets=None):
+        self.targets = EXPECTED_QUOTES.get(case, ()) if targets is None else targets
         self.args = args
         self.variant = variant
         self.record = {"called": False}
@@ -136,7 +164,7 @@ class LocalQwen:
                     raise ValueError("id outside candidate list")
                 selected = [by_id[i] for i in selection.selected]
                 self.record["selected_quotes"] = selected
-                self.record["covered"] = set(EXPECTED_QUOTES.get(self.case, ())) <= set(selected)
+                self.record["covered"] = set(self.targets) <= set(selected)
             else:
                 summary = LessonSummary.model_validate_json(raw)
                 self.record["schema_ok"] = True
@@ -151,13 +179,31 @@ class LocalQwen:
         return value
 
 
-async def measure(args, case, variant):
-    llm = LocalQwen(args, variant, case)
-    transcript = "\n".join(f"{speaker}: {text}" for speaker, text in CASES[case])
+async def measure(args, case, variant, fixture=None):
+    targets = fixture["targets"] if fixture else EXPECTED_QUOTES.get(case, ())
+    llm = None if args.offline else LocalQwen(args, variant, case, targets)
+    if fixture:
+        transcript = fixture["transcript"]
+    else:
+        transcript = "\n".join(f"{speaker}: {text}" for speaker, text in CASES[case])
     display = {}
     if args.contract == "selection":
-        result = await TutorSummarizer(llm)(ToolRequest(request_id="lesson", work=transcript))
+        request = ToolRequest(
+            request_id="lesson",
+            work=transcript,
+            student_context=fixture.get("context", "") if fixture else "",
+        )
+        result = await TutorSummarizer(llm)(request)
         display = {"display": result.text, "summary": result.summary, "context": result.compact}
+        if fixture:
+            display["final_scores"] = displayed_scores(fixture, result)
+            display["model_scores"] = None
+            display["api_cost_usd"] = 0
+            display["expected_early_exit"] = fixture["early_exit"]
+            if llm and llm.record.get("called"):
+                score = scores(fixture, set(llm.record.get("selected_quotes", ())))
+                score["strict"] &= bool(llm.record.get("accepted"))
+                display["model_scores"] = score
     elif case in EXPECTED_QUOTES:
         # Same four inputs that reached the agent in the original Telegram integration.
         ctx = LessonSummaryInput(
@@ -172,30 +218,52 @@ async def measure(args, case, variant):
             pass  # The adapter records raw text and failed checks for every attempted call.
     return {
         "contract": args.contract,
-        "model": args.model.name,
+        "model": "offline" if args.offline else args.model.name,
         "case": case,
         "prompt": variant,
-        **llm.record,
+        **(llm.record if llm else {"called": False}),
         **display,
     }
 
 
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
-    cli.add_argument("--binary", type=Path, required=True)
-    cli.add_argument("--model", type=Path, required=True)
+    cli.add_argument("--binary", type=Path)
+    cli.add_argument("--model", type=Path)
     cli.add_argument("--output", type=Path, required=True)
-    cli.add_argument("--cases", nargs="+", choices=CASES, default=list(CASES))
+    cli.add_argument("--cases", nargs="+")
+    cli.add_argument("--fixtures", type=Path, help="Labelled selection benchmark JSON")
+    cli.add_argument("--offline", action="store_true", help="Run the deterministic quote selector")
     cli.add_argument("--contract", choices=("selection", "legacy"), default="selection")
     args = cli.parse_args()
+    if args.offline and (args.contract != "selection" or args.model or args.binary):
+        cli.error("--offline runs quote selection without --model or --binary")
+    if not args.offline and not (args.binary and args.model):
+        cli.error("local inference requires --binary and --model")
+    fixtures = {}
+    if args.fixtures:
+        if args.contract != "selection":
+            cli.error("--fixtures requires --contract selection")
+        data = args.fixtures.read_bytes()
+        fixture_hash = hashlib.sha256(data).hexdigest()
+        fixtures = {f["id"]: f for f in json.loads(data)["cases"]}
+        if not fixtures:
+            cli.error("empty fixture file")
+    cases = args.cases or list(fixtures or CASES)
+    if unknown := set(cases).difference(fixtures or CASES):
+        cli.error(f"unknown case(s): {', '.join(sorted(unknown))}")
     variants = ("production",) if args.contract == "selection" else ("short", "production")
     with args.output.open("x", encoding="utf-8") as out:
-        for case in args.cases:
+        for case in cases:
             for variant in variants:
-                row = asyncio.run(measure(args, case, variant))
+                row = asyncio.run(measure(args, case, variant, fixtures.get(case)))
+                if fixtures:
+                    row.update(
+                        fixture_sha256=fixture_hash, case_properties=fixtures[case]["properties"]
+                    )
                 print(json.dumps(row, ensure_ascii=False), file=out, flush=True)
                 print(
-                    args.model.name,
+                    row["model"],
                     case,
                     variant,
                     row.get("seconds"),
