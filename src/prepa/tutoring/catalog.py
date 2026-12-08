@@ -160,7 +160,13 @@ class BankDocuments(LatexDocuments):
         return re.sub(r"(\\includegraphics(?:\[[^]]*\])?)\{([^}]+)\}", replace, text)
 
     async def render(
-        self, request_id: str, topic: str, lesson: tuple[Card, ...], homework: tuple[Card, ...]
+        self,
+        request_id: str,
+        topic: str,
+        lesson: tuple[Card, ...],
+        homework: tuple[Card, ...],
+        *,
+        assessment: bool = False,
     ) -> tuple[StoredFile, ...]:
         style = self.root / "knowledge/physics/tex"
         self.assets = {"physics-textbook.sty": (style / "physics-textbook.sty").read_bytes()}
@@ -176,9 +182,17 @@ class BankDocuments(LatexDocuments):
             "\n"
         )
         files = []
+        title = "Проверочная" if assessment else "Занятие и ДЗ"
         parts = [
-            ("student", "Занятие и ДЗ", lesson + homework, False),
-            ("teacher", "Для преподавателя: занятие и ДЗ", lesson + homework, True),
+            ("student", title, lesson + homework, False),
+            (
+                "teacher",
+                "Для преподавателя: проверочная"
+                if assessment
+                else "Для преподавателя: занятие и ДЗ",
+                lesson + homework,
+                True,
+            ),
         ]
         for name, title, cards, answers in parts:
             if not cards:
@@ -188,7 +202,8 @@ class BankDocuments(LatexDocuments):
                 body.append(
                     escape_text("Решения из ручного банка требуют проверки преподавателем.")
                 )
-            body.append(r"\section*{Занятие}")
+            if not assessment:
+                body.append(r"\section*{Занятие}")
             introduced: set[str] = set()
             for number, card in enumerate(cards, 1):
                 if card.intro not in introduced and card.intro.strip():
@@ -208,14 +223,17 @@ class BankDocuments(LatexDocuments):
                 else:
                     body.append(r"\par\vspace{15mm}")
             pdf = await self._compile(
-                preamble + "\n".join(body) + r"\end{document}", request_id, 1, name
+                preamble + "\n".join(body) + r"\end{document}",
+                request_id,
+                1,
+                name + "-assessment" if assessment else name,
             )
             files.append(
                 StoredFile(
                     name=pdf.name,
                     content_base64=base64.b64encode(pdf.content).decode(),
                     audience="teacher" if answers else "student",
-                    section="lesson",
+                    section="assessment" if assessment else "lesson",
                 )
             )
         return tuple(files)

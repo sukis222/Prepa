@@ -10,6 +10,7 @@ from uuid import uuid4
 from prepa.agents.contracts import StructuredLLM
 from prepa.agents.orchestrator.router import AgentAction
 from prepa.schemas.tutoring import Intent, StoredFile, TaskCard, ToolRequest, Upload
+from prepa.tutoring.assessment import overlaps_issued
 from prepa.tutoring.repository import Repository, Unit
 from prepa.tutoring.state import Job, Notice, Pupil, Session, Workspace
 
@@ -24,7 +25,7 @@ STUDENT_HELP = (
     "Здравствуйте! Я помощник для занятий с репетитором. Здесь можно получать материалы, "
     "сдавать ДЗ и проверочные, просить наводящие подсказки. "
     "/assignments — материалы; /submit ID — сдать работу; /hint ID — подсказка. "
-    "Проверка, проверочная, подсказчик и суммаризатор пока работают как заглушки."
+    "Проверку работы подтверждает преподаватель."
 )
 
 
@@ -70,6 +71,16 @@ def enqueue(
         job.context_revision = len(state.students[student_id].journal)
     state.jobs[identifier] = job
     return job
+
+
+def issued_tasks(state: Workspace, pupil_id: str) -> tuple[set[str], tuple[TaskCard, ...]]:
+    ids: set[str] = set()
+    cards: list[TaskCard] = []
+    for job in state.jobs.values():
+        if job.published_to == pupil_id and job.result:
+            ids.update(job.result.lesson_ids + job.result.homework_ids)
+            cards.extend(job.result.lesson_tasks + job.result.homework_tasks)
+    return ids, tuple(cards)
 
 
 def context_files(pupil: Pupil) -> tuple[StoredFile, ...]:
@@ -255,14 +266,21 @@ class Orchestrator:
             )
         elif command == "/choose" and len(args) == 1:
             job = state.jobs[args[0]]
-            if job.status != "ready" or not job.result or job.result.is_stub:
+            if (
+                job.status != "ready"
+                or not job.result
+                or not any(f.audience == "student" for f in job.result.files)
+                or job.result.is_stub
+            ):
                 raise ValueError("not ready")
             notice(
                 state,
                 teacher,
-                "Кому выдать занятие и ДЗ?",
+                "Кому выдать материалы?",
                 buttons=tuple(
-                    (p.name, f"/send {job.id} {p.id}") for p in state.students.values() if p.user_id
+                    (p.name, f"/send {job.id} {p.id}")
+                    for p in state.students.values()
+                    if p.user_id and (not job.student_id or job.student_id == p.id)
                 ),
             )
         elif command == "/students":
@@ -309,7 +327,9 @@ class Orchestrator:
             notice(
                 state, teacher, "Введите тему или код из /topics. Контекст ученика не используется."
             )
-        elif command in ("/assessment", "/summary", "/context") and len(args) == 1:
+        elif (command in ("/assessment", "/summary", "/context") and len(args) == 1) or (
+            command == "/assessment" and len(args) == 2
+        ):
             pupil = state.students[args[0]]
             if command == "/context":
                 notice(
@@ -322,14 +342,18 @@ class Orchestrator:
                 notice(
                     state,
                     teacher,
-                    "Пришлите текст транскрипта или запись (аудио/файл). "
-                    "Суммаризатор пока заглушка: после него итог вводится преподавателем.",
+                    "Пришлите текст урока или субтитры TXT/SRT/VTT в UTF-8. "
+                    "Пометьте реплики «Ученик:» и «Учитель:». Для аудио нужна расшифровка.",
                 )
             else:
+                ids, cards = issued_tasks(state, pupil.id)
                 job = enqueue(
                     state,
                     teacher,
                     AgentAction.BUILD_ASSESSMENT,
+                    lesson_count=int(args[1]) if len(args) == 2 else 3,
+                    task_ids=sorted(ids),
+                    tasks=[TaskCard(id=t.id, statement=t.statement) for t in cards],
                     student_id=pupil.id,
                     student_context=pupil.compact,
                 )
@@ -361,6 +385,17 @@ class Orchestrator:
                     state,
                     teacher,
                     "Эта выдача уже сохранена. /result позволяет получить файлы снова.",
+                )
+                return
+            if job.action == AgentAction.BUILD_ASSESSMENT and (
+                job.context_revision != len(pupil.journal)
+                or overlaps_issued(job.result, *issued_tasks(state, pupil.id))
+            ):
+                notice(
+                    state,
+                    teacher,
+                    "После подготовки изменился контекст или часть задач уже выдана. "
+                    f"Создайте проверочную заново: /assessment {pupil.id}",
                 )
                 return
             files = tuple(f for f in job.result.files if f.audience == "student")
@@ -404,7 +439,7 @@ class Orchestrator:
                 raise ValueError("not summary")
             state.sessions[str(teacher)] = Session(step="summary_long", values={"job": job.id})
             notice(
-                state, teacher, "Введите проверенный итог этого занятия: темы, задачи, затруднения."
+                state, teacher, "Введите итог этого занятия до 200 слов: темы, задачи, затруднения."
             )
         elif command == "/confirm_summary" and len(args) == 1:
             job = state.jobs[args[0]]
@@ -414,6 +449,16 @@ class Orchestrator:
                 or not job.result.summary
             ):
                 raise ValueError("no summary")
+            editing = state.sessions.get(str(teacher))
+            if (
+                editing
+                and editing.step in ("summary_long", "summary_compact")
+                and (editing.values["job"] == job.id)
+            ):
+                notice(
+                    state, teacher, "Завершите исправление итога и контекста или нажмите /cancel."
+                )
+                return
             if not job.approved:
                 pupil = state.students[job.student_id]
                 if job.context_revision != len(pupil.journal):
@@ -665,18 +710,19 @@ class Orchestrator:
             )
             del state.sessions[str(user)]
         elif session.step == "summary_long":
-            if not 1 <= len(text.strip()) <= 12000:
+            if not 1 <= len(text.strip()) <= 12000 or len(text.split()) > 200:
                 raise ValueError("summary")
             values["summary"], session.step = text, "summary_compact"
             current_job = state.jobs[values["job"]]
             current_pupil = state.students[current_job.student_id]
-            current_job.context_revision = len(current_pupil.journal)
+            values["context_revision"] = str(len(current_pupil.journal))
             current = current_pupil.compact
             notice(
                 state,
                 user,
                 "Введите обновлённый краткий контекст ученика целиком (до 6000 символов). "
-                "Сохраните актуальные сведения предыдущих занятий.\nТекущий контекст:\n" + current,
+                "Сохраните сведения прошлых занятий. Для проверочной укажите отдельной строкой "
+                "«Пройдено: код или название темы из /topics».\nТекущий контекст:\n" + current,
             )
         elif session.step == "summary_compact":
             if not 1 <= len(text.strip()) <= 6000:
@@ -688,6 +734,8 @@ class Orchestrator:
             job.result = ToolResult.model_validate(
                 {**job.result.model_dump(), "summary": values["summary"], "compact": text}
             )
+            # Older pending edits kept this revision on the job itself.
+            job.context_revision = int(values.get("context_revision", str(job.context_revision)))
             del state.sessions[str(user)]
             notice(
                 state,

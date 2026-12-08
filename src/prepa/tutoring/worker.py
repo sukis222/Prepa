@@ -107,6 +107,8 @@ class Worker:
                         ("Исправить", "/summary_text " + job.id),
                     ),
                 )
+            elif job.action == AgentAction.BUILD_ASSESSMENT and not result.files:
+                notice(unit.state, teacher, result.text)
             else:
                 notice(
                     unit.state,

@@ -331,15 +331,13 @@ async def _queue_order():
     assert repository.read().jobs[second.id].status == "queued"
 
 
-def test_other_tools_are_explicit_stubs():
+def test_homework_and_hint_still_use_explicit_stubs():
     async def check():
         router = build_router(AsyncMock())
         request = ToolRequest(request_id="stub-check")
         for action in (
             AgentAction.CHECK_HOMEWORK,
             AgentAction.GIVE_HINT,
-            AgentAction.BUILD_ASSESSMENT,
-            AgentAction.SUMMARIZE_LESSON,
         ):
             result = await router.dispatch(action, request)
             assert result.is_stub

@@ -1,5 +1,6 @@
 include README.md AGENTS.md .env.example
 recursive-include docs *.md
+include docs/experiments/tutoring-local-2026-12-08.jsonl integration_tests/tutoring_local_models.py
 recursive-include examples *.py
 recursive-include data/demo *.json *.md
 recursive-include tests *.py *.md *.html
