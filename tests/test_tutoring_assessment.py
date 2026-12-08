@@ -168,3 +168,25 @@ def test_parent_does_not_expand_into_explicitly_uncovered_child(tmp_path, monkey
     )
     assert not result.files
     compile_pdf.assert_not_awaited()
+
+
+def test_recent_hint_cannot_introduce_an_unconfirmed_or_withdrawn_topic(assessment):
+    builder, _ = assessment
+    context = "Пройдено: 1.1\nНе пройдено: 1.2\nТрудности: 1.3"
+    assert run(builder, context, count=3, recent_topics="1.2; 1.3").lesson_ids == ("a", "b", "c")
+
+
+def test_short_recent_pool_backfills_from_allowed_review_and_preserves_history(assessment):
+    builder, _ = assessment
+    result = run(builder, "Пройдено: 1.1\nПройдено: 1.3", count=3, task_ids=("a",))
+    assert result.lesson_ids == ("f", "b", "c")
+    exhausted = run(builder, "Пройдено: 1.1\nПройдено: 1.3", count=5)
+    assert not exhausted.files and "доступно 4" in exhausted.text
+
+
+def test_review_slot_uses_a_distinct_question_even_when_recent_topic_has_an_alias(assessment):
+    builder, _ = assessment
+    result = run(builder, "Пройдено: 1.1; 1.2", count=3, recent_topics="1.1")
+    # Old topic's first question aliases the second recent question. Reserve it
+    # for the recent slot and use the next distinct older question for review.
+    assert result.lesson_ids == ("a", "e", "b")

@@ -28,6 +28,8 @@ class ToolRequest(Contract):
     homework_count: Annotated[int, Field(ge=0, le=20)] = 5
     # Only tools that need it receive context. Lesson creation always receives "".
     student_context: Annotated[str, Field(max_length=6000)] = ""
+    # Optional heading from the latest confirmed lesson, used only for assessments.
+    recent_topics: Annotated[str, Field(max_length=6000)] = ""
     task_ids: tuple[str, ...] = ()
     tasks: tuple[TaskCard, ...] = ()
     work: Annotated[str, Field(max_length=100000)] = ""

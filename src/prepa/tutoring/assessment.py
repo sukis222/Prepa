@@ -2,7 +2,8 @@
 
 import asyncio
 import re
-from itertools import zip_longest
+from collections.abc import Iterator
+from itertools import cycle, zip_longest
 
 from prepa.schemas.tutoring import TaskCard, ToolRequest, ToolResult
 from prepa.tutoring.catalog import BankDocuments, Card, LocalCatalog
@@ -15,18 +16,31 @@ _PROFILE_ROW = re.compile(
 )
 
 
-def _covered_topics(context: str, catalog: LocalCatalog) -> dict[str, str]:
-    # Compare complete catalogue labels or codes. A future intention or a quoted
-    # name in free-form notes is insufficient evidence to include a topic.
+def last_lesson_topics(journal: list[str]) -> str:
+    """Read only the explicitly labelled header of the most recently confirmed note."""
+    if journal:
+        lines = journal[-1].splitlines()
+        if len(lines) > 1:
+            if match := re.fullmatch(r"Темы занятия:\s*(.+)", lines[1], re.I):
+                return match[1] if len(match[1]) <= 6000 else ""
+    return ""
+
+
+def _topic_groups(
+    context: str, recent_hint: str, catalog: LocalCatalog
+) -> tuple[dict[str, str], set[str]]:
     requested: list[tuple[str, bool]] = []
+    confirmed_lines: list[str] = []
     for line in context.splitlines():
         if match := _STATUS.fullmatch(line.strip()):
             covered = match[1].casefold() not in ("не пройдено", "в процессе")
-            requested.extend((s.strip().rstrip("."), covered) for s in match[2].split(";"))
+            requested.append((match[2], covered))
+            if covered:
+                confirmed_lines.append(match[2])
         elif match := _PROFILE_ROW.fullmatch(line.strip()):
             requested.append((match[1], match[2].casefold() == "пройдено"))
     if not any(covered for _, covered in requested):
-        return {}
+        return {}, set()
 
     names: dict[str, set[str]] = {}
     codes: dict[str, str] = {}
@@ -42,25 +56,39 @@ def _covered_topics(context: str, catalog: LocalCatalog) -> dict[str, str]:
                 codes[partial] = label
                 names.setdefault(label.casefold(), set()).add(partial)
 
-    status: dict[str, bool] = {}
-    for entry, covered in requested:
-        # Some catalogue labels contain commas themselves.
-        items = [entry] if entry.casefold() in names else entry.split(",")
-        for item in items:
-            item = item.strip()
-            if item in codes:
-                status[item] = covered
-            elif len(matches := names.get(item.casefold(), set())) == 1:
-                code = next(iter(matches))
-                status[code] = covered
-    # A parent code includes all its children in LocalCatalog. If any child was
-    # explicitly ruled out, select only explicitly covered subtopics.
+    def resolve(text: str) -> Iterator[str]:
+        for raw in text.split(";"):
+            entry = raw.strip().rstrip(".")
+            # Some complete catalogue labels contain commas themselves.
+            for item in [entry] if entry.casefold() in names else entry.split(","):
+                item = item.strip()
+                if item in codes:
+                    yield item
+                elif len(matches := names.get(item.casefold(), set())) == 1:
+                    yield next(iter(matches))
+
+    status = {code: covered for entry, covered in requested for code in resolve(entry)}
+    # A broad topic would expand into an explicitly excluded subtopic.
     excluded = [code for code, covered in status.items() if not covered]
-    return {
+    topics = {
         code: codes[code]
         for code, covered in status.items()
         if covered and not any(child.startswith(code + ".") for child in excluded)
     }
+    # The summarizer appends newly confirmed topic lines in lesson order. A single
+    # list or a syllabus status table alone gives no evidence of recency.
+    if not recent_hint and len(confirmed_lines) > 1:
+        recent_hint = confirmed_lines[-1]
+    recent: set[str] = set()
+    for hint in resolve(recent_hint):
+        for code in tuple(topics):
+            if code == hint or code.startswith(hint + "."):
+                recent.add(code)
+            elif hint.startswith(code + "."):
+                # A specific recent subtopic of an approved broad topic is in scope.
+                topics[hint] = codes[hint]
+                recent.add(hint)
+    return topics, recent
 
 
 class _IssuedCards:
@@ -79,6 +107,10 @@ class _IssuedCards:
                 # Earlier lesson records with a custom bank intro have no source
                 # comment. Preserve line boundaries to avoid matching partial words.
                 self.legacy.append("\n".join(" ".join(line.split()) for line in body.splitlines()))
+
+    def add(self, card: Card) -> None:
+        self.ids.add(card.id)
+        self.bodies.add(" ".join(card.statement.split()))
 
     def contains(self, task_id: str, statement: str) -> bool:
         if task_id in self.ids or " ".join(statement.split()) in self.bodies:
@@ -100,24 +132,46 @@ class AssessmentBuilder:
         self.catalog, self.documents = catalog, documents
 
     def _select(self, request: ToolRequest) -> tuple[str, tuple[Card, ...]]:
-        topics = _covered_topics(request.student_context, self.catalog)
+        topics, recent = _topic_groups(request.student_context, request.recent_topics, self.catalog)
+        pools = {code: self.catalog.candidates(code) for code in topics}
+        issued = _IssuedCards(set(request.task_ids), request.tasks)
+
+        def available(
+            codes: list[str], skip: _IssuedCards | None = None
+        ) -> Iterator[tuple[str, Card]]:
+            for row in zip_longest(*(pools[code] for code in codes)):
+                for code, card in zip(codes, row, strict=True):
+                    if (
+                        card
+                        and not (skip and skip.contains(card.id, card.statement))
+                        and not issued.contains(card.id, card.statement)
+                    ):
+                        yield code, card
+
+        recent_bank = _IssuedCards(set(), ())
+        for code in recent:
+            for card in pools[code]:
+                recent_bank.add(card)
+        new_cards = available([code for code in topics if code in recent])
+        # Broad, older topics may contain the exact same cards as their recent child.
+        review = available([code for code in topics if code not in recent], recent_bank)
         chosen: list[Card] = []
         selected_topics: dict[str, str] = {}
-        issued = _IssuedCards(set(request.task_ids), request.tasks)
-        pools = [self.catalog.candidates(code) for code in topics]
-        for row in zip_longest(*pools):
-            for code, card in zip(topics, row, strict=True):
-                if card is None:
-                    continue
-                if issued.contains(card.id, card.statement):
-                    continue
-                issued.ids.add(card.id)
-                issued.bodies.add(" ".join(card.statement.split()))
-                chosen.append(card)
-                selected_topics[code] = topics[code]
-                if len(chosen) == request.lesson_count:
-                    return ", ".join(selected_topics.values()), tuple(chosen)
-        return next(iter(topics.values()), ""), tuple(chosen)
+        # Recent / review / recent supplies ten new-topic and five cumulative tasks
+        # in a normal test of fifteen; a sparse pool gives its unused slots to the other.
+        for preferred, other in cycle(
+            ((new_cards, review), (review, new_cards), (new_cards, review))
+        ):
+            item = next(preferred, None) or next(other, None)
+            if item is None:
+                break
+            code, card = item
+            issued.add(card)
+            chosen.append(card)
+            selected_topics[code] = topics[code]
+            if len(chosen) == request.lesson_count:
+                break
+        return ", ".join(selected_topics.values()) or next(iter(topics.values()), ""), tuple(chosen)
 
     async def __call__(self, request: ToolRequest) -> ToolResult:
         topic, cards = await asyncio.to_thread(self._select, request)

@@ -117,7 +117,7 @@ async def main(repo, output, base_commit):
     coverage = []
     for code in sources:
         authoritative, unique = allowed([code], sources)
-        for count in (1, 3, 30):
+        for count in (1, 3, 15, 30):
             request = req("coverage", "Пройдено: " + code, count)
             before = docs.calls
             first = await builder(request)
@@ -215,6 +215,16 @@ async def main(repo, output, base_commit):
     for code in ["3.9.1", "4.2.1"]:
         required = {r[0] for r in allowed([code], sources)[0]}
         assert sum(i in required for i in limited.lesson_ids) == 3
+    weekly = await check(
+        "fifteen-recent-and-cumulative", "Пройдено: 3.9\nПройдено: 1.1", ["3.9", "1.1"], 15
+    )
+    new_pool = {r[0] for r in allowed(["1.1"], sources)[0]}
+    assert sum(i in new_pool for i in weekly.lesson_ids) == 10
+    sparse = await check(
+        "fifteen-sparse-recent", "Пройдено: 1.1\nПройдено: 4.2.1", ["1.1", "4.2.1"], 15
+    )
+    small_pool = {r[0] for r in allowed(["4.2.1"], sources)[0]}
+    assert set(sparse.lesson_ids) & small_pool == small_pool
     await check("future-only", "Закон Ома разберём на следующем уроке.", expected="unconfirmed")
     await check("in-progress-only", "В процессе: 3.9.1", expected="unconfirmed")
     await check(
@@ -289,7 +299,7 @@ async def main(repo, output, base_commit):
         distinct_bank_question_ids=len({r[0] for rows in sources.values() for r in rows}),
         topic_count_requests=len(coverage),
         actual_selector_calls_in_sweep=2 * len(coverage),
-        requested_sizes=[1, 3, 30],
+        requested_sizes=[1, 3, 15, 30],
         complete_combinations=counts["complete"],
         insufficient_combinations=counts["insufficient"],
         verified_pdf_files=len(pdfs) * 2,

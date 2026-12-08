@@ -78,7 +78,7 @@ def test_confirmed_summary_drives_only_its_pupils_assessment(classroom):
         await say("/confirm_summary " + note.id)
         assert not (await draft("/assessment boris")).result.files
 
-        test = await draft("/assessment anna")
+        test = await draft("/assessment anna 3")
         assert len(test.result.lesson_ids) == 3 and "different" not in test.result.lesson_ids
         await say(f"/send {test.id} boris")
         assert not repo.read().jobs[test.id].published_to
@@ -130,10 +130,10 @@ def test_pending_assessment_cannot_reissue_cards_even_with_new_ids(classroom, tm
     async def scenario():
         async with repo.transaction(1) as unit:
             unit.state.students["anna"].compact = "Пройдено: 1.1"
-        first = await draft("/assessment anna")
+        first = await draft("/assessment anna 3")
         bank = tmp_path / "output/topics/task-1-1.tex"
         bank.write_text(bank.read_text().replace("{id-", "{alias-"))
-        pending = await draft("/assessment anna")
+        pending = await draft("/assessment anna 3")
         assert len(first.result.lesson_ids) == len(pending.result.lesson_ids) == 3
         assert set(first.result.lesson_ids).isdisjoint(pending.result.lesson_ids)
         assert [t.statement for t in first.result.lesson_tasks] == [
@@ -142,7 +142,7 @@ def test_pending_assessment_cannot_reissue_cards_even_with_new_ids(classroom, tm
         await say(f"/send {first.id} anna")
         await say(f"/send {pending.id} anna")
         assert repo.read().jobs[pending.id].published_to == ""
-        fresh = await draft("/assessment anna")
+        fresh = await draft("/assessment anna 3")
         assert {t.statement for t in fresh.result.lesson_tasks}.isdisjoint(
             t.statement for t in first.result.lesson_tasks
         )
@@ -186,5 +186,45 @@ def test_revising_an_old_draft_never_confirms_half_an_edit(classroom):
         await say("/confirm_summary " + old.id)
         assert not repo.read().jobs[old.id].approved
         assert repo.read().students["anna"].compact == "Пройдено: давление"
+
+    asyncio.run(scenario())
+
+
+def test_default_fifteen_mixes_last_confirmed_lesson_with_older_work(classroom, tmp_path):
+    repo, say, draft = classroom
+    for topic, prefix in (("1-1", "hydraulic"), ("1-13", "pressure")):
+        bank = tmp_path / "output/topics" / f"task-{topic}.tex"
+        bank.write_text(
+            "\\begin{document}\n"
+            + "\n".join(
+                rf"\BankTask{{{prefix}-{i}}}{{Условие {prefix} {i}}}{{Ответ {i}}}"
+                for i in range(16)
+            )
+        )
+
+    async def confirm(code):
+        note = await draft(
+            "/summary anna", f"Учитель: Разобрали {code}.\nУченик: Я разделил силу на площадь."
+        )
+        await say("/confirm_summary " + note.id)
+        assert repo.read().jobs[note.id].approved
+
+    async def scenario():
+        await confirm("1.1")
+        await confirm("1.13")
+        test = await draft("/assessment anna")
+        assert test.request.lesson_count == 15
+        assert test.request.recent_topics == "1.13"
+        assert len(test.result.lesson_ids) == 15
+        assert sum(key.startswith("pressure-") for key in test.result.lesson_ids) == 10
+
+        # Revisiting an older topic changes the recent group even if the compact
+        # profile already contains the topic and its lines stay in the old order.
+        previous = repo.read().students["anna"].compact
+        await confirm("1.1")
+        assert repo.read().students["anna"].compact == previous
+        reviewed = await draft("/assessment anna")
+        assert sum(key.startswith("hydraulic-") for key in reviewed.result.lesson_ids) == 10
+        assert not (await draft("/assessment boris")).result.files
 
     asyncio.run(scenario())

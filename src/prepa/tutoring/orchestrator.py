@@ -10,7 +10,7 @@ from uuid import uuid4
 from prepa.agents.contracts import StructuredLLM
 from prepa.agents.orchestrator.router import AgentAction
 from prepa.schemas.tutoring import Intent, StoredFile, TaskCard, ToolRequest, Upload
-from prepa.tutoring.assessment import overlaps_issued
+from prepa.tutoring.assessment import last_lesson_topics, overlaps_issued
 from prepa.tutoring.repository import Repository, Unit
 from prepa.tutoring.state import Job, Notice, Pupil, Session, Workspace
 
@@ -351,11 +351,12 @@ class Orchestrator:
                     state,
                     teacher,
                     AgentAction.BUILD_ASSESSMENT,
-                    lesson_count=int(args[1]) if len(args) == 2 else 3,
+                    lesson_count=int(args[1]) if len(args) == 2 else 15,
                     task_ids=sorted(ids),
                     tasks=[TaskCard(id=t.id, statement=t.statement) for t in cards],
                     student_id=pupil.id,
                     student_context=pupil.compact,
+                    recent_topics=last_lesson_topics(pupil.journal),
                 )
                 notice(state, teacher, "Проверочная поставлена в очередь: " + job.id)
         elif command in ("/history", "/status"):
