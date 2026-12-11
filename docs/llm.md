@@ -27,6 +27,7 @@ async with ModelRegistry() as models:
 | `tutoring_router` | Новый бот: разбор намерения при `TUTORING_ROUTER=llm` | `OPENROUTER_*` |
 | `tutoring_summary` | Новый бот: выбор цитат для итога занятия | `TUTORING_SUMMARIZER=openrouter`; `TUTORING_SUMMARIZER_MODEL` — платная модель с собственным маршрутом, пусто — общая бесплатная |
 | `homework_check` | Проверка решения по фотографии | `HOMEWORK_CHECK_MODEL` (пусто — выключено), `HOMEWORK_CHECK_PROVIDER` (`openai`, `ollama`), `OPENAI_API_KEY`, `HOMEWORK_CHECK_*` |
+| `hint` | Наводка ученику по задаче ДЗ (`/hint`) | `HINT_MODEL` (пусто — общая наводка), `HINT_PROVIDER`, `OPENAI_API_KEY`, `HINT_*` |
 
 Переменные первых трёх ролей сохранили прежний смысл: перенос в реестр не меняет запросы
 к провайдерам. Роли с одинаковыми настройками используют один HTTP-клиент; реестр
@@ -41,7 +42,7 @@ async with ModelRegistry() as models:
 использует свой ключ. Для общего запуска на сервере нужен один ключ проекта:
 
 - `OPENROUTER_API_KEY` — все роли через OpenRouter, включая платную модель итога занятия;
-- `OPENAI_API_KEY` — проверка ДЗ при `HOMEWORK_CHECK_PROVIDER=openai`.
+- `OPENAI_API_KEY` — проверка ДЗ и подсказки при провайдере `openai`.
 
 Роли без ключа или без модели выключены, остальная часть бота работает. Лимит расходов
 стоит задать у самого ключа в кабинете провайдера.

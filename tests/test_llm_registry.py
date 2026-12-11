@@ -31,6 +31,10 @@ ENV = (
     "HOMEWORK_CHECK_MAX_TOKENS",
     "HOMEWORK_CHECK_INPUT_PRICE",
     "HOMEWORK_CHECK_OUTPUT_PRICE",
+    "HINT_MODEL",
+    "HINT_PROVIDER",
+    "HINT_REASONING",
+    "HINT_MAX_TOKENS",
     "OLLAMA_MODEL",
 )
 
@@ -123,6 +127,24 @@ def test_homework_openai_profile(monkeypatch):
         8.0,
     )
     assert "openai-secret" not in repr(settings)
+
+
+def test_hint_role_reads_its_own_prefix(monkeypatch):
+    assert ModelRegistry().get(Role.HINT) is None
+    monkeypatch.setenv("HINT_MODEL", "gpt-text")
+    monkeypatch.setenv("HINT_REASONING", "minimal")
+    monkeypatch.setenv("HOMEWORK_CHECK_MODEL", "gpt-vision")
+    registry = ModelRegistry()
+    hint, check = registry.require(Role.HINT), registry.require(Role.HOMEWORK_CHECK)
+    assert (inner(hint).settings.model, inner(hint).settings.max_output_tokens) == (
+        "gpt-text",
+        4000,
+    )
+    assert inner(hint).settings.reasoning_effort == "minimal"
+    assert inner(check).settings.max_output_tokens == 16000 and hint.role == Role.HINT
+    monkeypatch.setenv("HINT_MAX_TOKENS", "many")
+    with pytest.raises(ValueError, match="HINT_MAX_TOKENS"):
+        ModelRegistry().get(Role.HINT)
 
 
 def test_homework_ollama_profile(monkeypatch):

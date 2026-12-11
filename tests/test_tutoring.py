@@ -160,7 +160,8 @@ def test_full_teacher_student_flow_survives_reconstruction(tmp_path):
         await say(10, "/hint " + job_id)
         await say(10, "Не понимаю, с чего начать")
         hint_job = list(repo.read().jobs.values())[-1]
-        assert all(not t.solution for t in hint_job.request.tasks)
+        assert all(t.solution for t in hint_job.request.tasks)  # hint coach checks leaks
+        assert hint_job.request.previous_hints == ()
         await worker.process(1)
         assert repo.read().jobs[hint_job.id].result.is_stub
         await say(10, "/submit " + job_id)

@@ -18,6 +18,7 @@ from aiogram.types import (
     Message,
 )
 
+from prepa.agents.hint_coach import HintCoach
 from prepa.agents.homework_checker import HomeworkChecker
 from prepa.bot.settings import Settings
 from prepa.llm import ModelRegistry, Role
@@ -25,6 +26,7 @@ from prepa.llm.images import MAX_IMAGE_BYTES
 from prepa.schemas.tutoring import ToolRequest, ToolResult, Upload
 from prepa.tutoring.assessment import AssessmentBuilder
 from prepa.tutoring.catalog import BankDocuments, LessonBuilder, LocalCatalog
+from prepa.tutoring.hints import HintTool
 from prepa.tutoring.homework import HomeworkTool, exam_lines
 from prepa.tutoring.orchestrator import Orchestrator
 from prepa.tutoring.repository import PostgresWorkflow
@@ -179,6 +181,13 @@ async def fetch_upload(bot: Bot, upload: Upload) -> bytes | None:
     return buffer.getvalue()
 
 
+def positive(name: str, default: int) -> int:
+    raw = os.environ.get(name, "").strip() or str(default)
+    if not raw.isdigit() or int(raw) < 1:
+        raise ValueError(f"{name}: целое число больше нуля")
+    return int(raw)
+
+
 async def run(settings: Settings) -> None:
     root = await asyncio.to_thread(Path(os.environ.get("KNOWLEDGE_ROOT", ".")).resolve)
     catalog = LocalCatalog(root)
@@ -197,6 +206,7 @@ async def run(settings: Settings) -> None:
             account.username or "",
             topics,
             llm,
+            hint_limit=positive("HINT_DAILY_LIMIT", 10),
         )
         documents = BankDocuments(root, engine=os.environ.get("LATEX_ENGINE", "xelatex"))
         summarizer = TutorSummarizer(summary_llm)
@@ -210,9 +220,12 @@ async def run(settings: Settings) -> None:
             lambda upload: fetch_upload(bot, upload),
             await asyncio.to_thread(exam_lines, root),
         )
+        hint_llm = models.get(Role.HINT)
+        coach = HintTool(HintCoach(hint_llm) if hint_llm else None, positive("HINT_TASK_LIMIT", 3))
         tools = build_router(
             LessonBuilder(catalog, documents),
             checker=homework,
+            coach=coach,
             examiner=AssessmentBuilder(catalog, documents),
             summarizer=summary_job,
         )

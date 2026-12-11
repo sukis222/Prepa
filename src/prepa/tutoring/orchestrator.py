@@ -9,7 +9,7 @@ from uuid import uuid4
 
 from prepa.agents.contracts import StructuredLLM
 from prepa.agents.orchestrator.router import AgentAction
-from prepa.schemas.tutoring import Intent, StoredFile, TaskCard, ToolRequest, Upload
+from prepa.schemas.tutoring import Intent, PastHint, StoredFile, TaskCard, ToolRequest, Upload
 from prepa.tutoring.assessment import last_lesson_topics, overlaps_issued
 from prepa.tutoring.repository import Repository, Unit
 from prepa.tutoring.state import Job, Notice, Pupil, Session, Workspace
@@ -73,6 +73,35 @@ def enqueue(
     return job
 
 
+HINT_WINDOW = 24 * 60 * 60
+
+
+def hints_today(state: Workspace, pupil_id: str) -> int:
+    """Hint requests of the pupil in the last 24 hours, failed ones included."""
+    since = datetime.now(UTC).timestamp() - HINT_WINDOW
+    return sum(
+        job.action == AgentAction.GIVE_HINT
+        and job.student_id == pupil_id
+        and job.created_at >= since
+        for job in state.jobs.values()
+    )
+
+
+def past_hints(state: Workspace, pupil_id: str, parent_id: str) -> tuple[PastHint, ...]:
+    """Real hints already given for this assignment, oldest first; stubs carry no task."""
+    jobs = sorted(state.jobs.values(), key=lambda job: job.created_at)
+    return tuple(
+        PastHint(task_id=job.result.task_ids[0], text=job.result.text)
+        for job in jobs
+        if job.action == AgentAction.GIVE_HINT
+        and job.student_id == pupil_id
+        and job.parent_id == parent_id
+        and job.result is not None
+        and not job.result.is_stub
+        and job.result.task_ids
+    )[-100:]
+
+
 def issued_tasks(state: Workspace, pupil_id: str) -> tuple[set[str], tuple[TaskCard, ...]]:
     ids: set[str] = set()
     cards: list[TaskCard] = []
@@ -112,9 +141,11 @@ class Orchestrator:
         bot_username: str,
         topics: str,
         llm: StructuredLLM | None = None,
+        hint_limit: int = 10,
     ):
         self.repository, self.teacher_ids = repository, teacher_ids
         self.bot_username, self.topics, self.llm = bot_username, topics, llm
+        self.hint_limit = hint_limit
 
     def teacher_allowed(self, user_id: int) -> bool:
         return self.teacher_ids is None or user_id in self.teacher_ids
@@ -520,7 +551,14 @@ class Orchestrator:
             parent = state.jobs[args[0]]
             if parent.published_to != pupil_id or not parent.result:
                 raise ValueError("not assigned")
-            if command == "/result":
+            if command == "/hint" and hints_today(state, pupil_id) >= self.hint_limit:
+                notice(
+                    state,
+                    user,
+                    f"Лимит подсказок на сутки исчерпан ({self.hint_limit}). Попробуй ещё раз "
+                    "сам или сдай решение через /submit — преподаватель разберёт ошибки.",
+                )
+            elif command == "/result":
                 notice(
                     state,
                     user,
@@ -681,7 +719,7 @@ class Orchestrator:
                     TaskCard(
                         id=t.id,
                         statement=t.statement,
-                        solution="" if action == AgentAction.GIVE_HINT else t.solution,
+                        solution=t.solution,
                     )
                     for t in (
                         (parent.result.homework_tasks or parent.result.lesson_tasks)
@@ -692,6 +730,9 @@ class Orchestrator:
                 student_context=state.students[values["pupil"]].compact
                 if action == AgentAction.SUMMARIZE_LESSON
                 else "",
+                previous_hints=past_hints(state, values["pupil"], values.get("parent", ""))
+                if action == AgentAction.GIVE_HINT
+                else (),
             )
             del state.sessions[str(user)]
             notice(state, user, "Запрос принят: " + job.id)

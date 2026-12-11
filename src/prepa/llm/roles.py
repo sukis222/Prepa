@@ -30,6 +30,8 @@ class Role(StrEnum):
     """Tutoring bot: quote selection for confirmed lesson summaries."""
     HOMEWORK_CHECK = "homework_check"
     """Checking a pupil's photographed solution; needs image input."""
+    HINT = "hint"
+    """One guiding hint for a pupil stuck on an assigned task; never the answer."""
 
 
 def _get(name: str, default: str = "") -> str:
@@ -101,11 +103,12 @@ class ModelRegistry:
         return self._shared(("ollama", settings), lambda: OllamaLLM(settings))
 
     def _build(self, role: Role) -> MeteredLLM | None:
-        builders = {
+        builders: dict[Role, Callable[[], MeteredLLM | None]] = {
             Role.PREPARATION: self._preparation,
             Role.TUTORING_ROUTER: self._tutoring_router,
             Role.TUTORING_SUMMARY: self._tutoring_summary,
-            Role.HOMEWORK_CHECK: self._homework_check,
+            Role.HOMEWORK_CHECK: lambda: self._direct(Role.HOMEWORK_CHECK, "HOMEWORK_CHECK", 16000),
+            Role.HINT: lambda: self._direct(Role.HINT, "HINT", 4000),
         }
         return builders[role]()
 
@@ -148,33 +151,34 @@ class ModelRegistry:
         adapter = self._shared(("openrouter", paid), lambda: OpenRouterLLM(paid))
         return self._metered(Role.TUTORING_SUMMARY, adapter, "openrouter", paid.model)
 
-    def _homework_check(self) -> MeteredLLM | None:
-        model = _get("HOMEWORK_CHECK_MODEL")
+    def _direct(self, role: Role, prefix: str, max_tokens: int) -> MeteredLLM | None:
+        """A role on the direct OpenAI API or local Ollama, configured by PREFIX_* variables."""
+        model = _get(f"{prefix}_MODEL")
         if not model:
             return None
-        provider = _get("HOMEWORK_CHECK_PROVIDER", "openai").lower()
+        provider = _get(f"{prefix}_PROVIDER", "openai").lower()
         if provider == "openai":
-            effort = _get("HOMEWORK_CHECK_REASONING") or None
-            detail = _get("HOMEWORK_CHECK_IMAGE_DETAIL", "high")
-            tokens = _get("HOMEWORK_CHECK_MAX_TOKENS", "16000")
+            effort = _get(f"{prefix}_REASONING") or None
+            detail = _get(f"{prefix}_IMAGE_DETAIL", "high")
+            tokens = _get(f"{prefix}_MAX_TOKENS", str(max_tokens))
             if effort not in (None, "minimal", "low", "medium", "high"):
-                raise ValueError("HOMEWORK_CHECK_REASONING: minimal, low, medium или high")
+                raise ValueError(f"{prefix}_REASONING: minimal, low, medium или high")
             if detail not in ("low", "high", "auto"):
-                raise ValueError("HOMEWORK_CHECK_IMAGE_DETAIL: low, high или auto")
+                raise ValueError(f"{prefix}_IMAGE_DETAIL: low, high или auto")
             if not tokens.isdigit():
-                raise ValueError("HOMEWORK_CHECK_MAX_TOKENS: целое число")
+                raise ValueError(f"{prefix}_MAX_TOKENS: целое число")
             settings = OpenAISettings(
                 api_key=_get("OPENAI_API_KEY"),
                 model=model,
                 max_output_tokens=int(tokens),
                 reasoning_effort=effort,  # type: ignore[arg-type]
                 image_detail=detail,  # type: ignore[arg-type]
-                input_price=_float("HOMEWORK_CHECK_INPUT_PRICE"),
-                output_price=_float("HOMEWORK_CHECK_OUTPUT_PRICE"),
+                input_price=_float(f"{prefix}_INPUT_PRICE"),
+                output_price=_float(f"{prefix}_OUTPUT_PRICE"),
             )
             adapter = self._shared(("openai", settings), lambda: OpenAILLM(settings))
-            return self._metered(Role.HOMEWORK_CHECK, adapter, "openai", model)
+            return self._metered(role, adapter, "openai", model)
         if provider == "ollama":
             local = OllamaSettings(model=model)
-            return self._metered(Role.HOMEWORK_CHECK, self._ollama(local), "ollama", model)
-        raise ValueError("HOMEWORK_CHECK_PROVIDER: openai или ollama")
+            return self._metered(role, self._ollama(local), "ollama", model)
+        raise ValueError(f"{prefix}_PROVIDER: openai или ollama")

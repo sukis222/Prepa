@@ -27,6 +27,7 @@ where = ["src"]
 "prepa.agents.assignments" = ["prompt.md"]
 "prepa.agents.reviewer" = ["prompt.md"]
 "prepa.agents.homework_checker" = ["prompt.md"]
+"prepa.agents.hint_coach" = ["prompt.md"]
 "prepa.task_bank.fipi" = ["*.pem"]
 
 [tool.pytest.ini_options]
