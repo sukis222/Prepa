@@ -14,7 +14,7 @@ from prepa.llm.fallback import RateLimitFallbackLLM
 from prepa.llm.images import MAX_IMAGE_BYTES, check_images, user_content
 from prepa.llm.ollama import OllamaLLM, OllamaSettings
 from prepa.llm.openai import OpenAILLM
-from prepa.llm.openrouter import DEFAULT_MODEL, OpenRouterLLM, OpenRouterSettings
+from prepa.llm.openrouter import DEFAULT_MODEL, OpenRouterLLM, OpenRouterSettings, PaidRouteSettings
 from prepa.llm.usage import MeteredLLM, RoleTotals, report_usage
 
 PNG = ImageInput("image/png", b"\x89PNG fake")
@@ -31,10 +31,17 @@ ENV = (
     "HOMEWORK_CHECK_MAX_TOKENS",
     "HOMEWORK_CHECK_INPUT_PRICE",
     "HOMEWORK_CHECK_OUTPUT_PRICE",
+    "HOMEWORK_CHECK_OPENROUTER_PROVIDERS",
     "HINT_MODEL",
     "HINT_PROVIDER",
     "HINT_REASONING",
     "HINT_MAX_TOKENS",
+    "HINT_INPUT_PRICE",
+    "HINT_OUTPUT_PRICE",
+    "LLM_MODEL",
+    "TUTORING_ROUTER_PROVIDER",
+    "TUTORING_ROUTER_MODEL",
+    "TUTORING_SUMMARIZER_REASONING",
     "OLLAMA_MODEL",
 )
 
@@ -361,3 +368,83 @@ def test_fallback_passes_images_to_the_local_model():
     llm = RateLimitFallbackLLM(Primary(), Local())  # type: ignore[arg-type]
     run(llm.generate(system_prompt="s", user_prompt="u", response_schema={}, images=[PNG]))
     assert calls[0]["images"] == [PNG]
+
+
+# Provider per role ----------------------------------------------------------------------
+
+
+def test_preparation_on_openai_needs_its_model(monkeypatch):
+    monkeypatch.setenv("LLM_PROVIDER", "openai")
+    with pytest.raises(ValueError, match="LLM_MODEL"):
+        ModelRegistry().get(Role.PREPARATION)
+    monkeypatch.setenv("LLM_MODEL", "gpt-text")
+    llm = ModelRegistry().require(Role.PREPARATION)
+    assert isinstance(inner(llm), OpenAILLM) and inner(llm).settings.max_output_tokens == 8192
+
+
+@pytest.mark.parametrize(
+    ("provider", "model", "kind"),
+    [("openai", "gpt-nano", OpenAILLM), ("ollama", "qwen", OllamaLLM)],
+)
+def test_router_can_leave_openrouter(monkeypatch, provider, model, kind):
+    monkeypatch.setenv("TUTORING_ROUTER_PROVIDER", provider)
+    with pytest.raises(ValueError, match="TUTORING_ROUTER_MODEL"):
+        ModelRegistry().get(Role.TUTORING_ROUTER)
+    monkeypatch.setenv("TUTORING_ROUTER_MODEL", model)
+    llm = ModelRegistry().require(Role.TUTORING_ROUTER)
+    assert isinstance(inner(llm), kind) and llm.provider == provider
+
+
+def test_router_paid_openrouter_route(monkeypatch):
+    monkeypatch.setenv("TUTORING_ROUTER_MODEL", "openai/gpt-5.4-nano")
+    with pytest.raises(ValueError, match="TUTORING_ROUTER_INPUT_PRICE"):
+        ModelRegistry().get(Role.TUTORING_ROUTER)
+    monkeypatch.setenv("TUTORING_ROUTER_INPUT_PRICE", "0.2")
+    monkeypatch.setenv("TUTORING_ROUTER_OUTPUT_PRICE", "1.25")
+    settings = inner(ModelRegistry().require(Role.TUTORING_ROUTER)).settings
+    assert isinstance(settings, PaidRouteSettings) and settings.max_tokens == 1024
+
+
+@pytest.mark.parametrize(("mode", "kind"), [("openai", OpenAILLM), ("ollama", OllamaLLM)])
+def test_summary_on_openai_or_ollama(monkeypatch, mode, kind):
+    monkeypatch.setenv("TUTORING_SUMMARIZER", mode)
+    assert ModelRegistry().get(Role.TUTORING_SUMMARY) is None  # no model: local selection
+    monkeypatch.setenv("TUTORING_SUMMARIZER_MODEL", "gpt-6.1-terra")
+    monkeypatch.setenv("TUTORING_SUMMARIZER_REASONING", "low")
+    llm = ModelRegistry().require(Role.TUTORING_SUMMARY)
+    assert isinstance(inner(llm), kind)
+    if kind is OpenAILLM:
+        assert inner(llm).settings.reasoning_effort == "low"
+
+
+def test_summary_with_broken_openai_settings_falls_back_to_local(monkeypatch):
+    monkeypatch.setenv("TUTORING_SUMMARIZER", "openai")
+    monkeypatch.setenv("TUTORING_SUMMARIZER_MODEL", "gpt-6.1-terra")
+    monkeypatch.setenv("TUTORING_SUMMARIZER_REASONING", "max")
+    assert ModelRegistry().get(Role.TUTORING_SUMMARY) is None
+
+
+def test_homework_and_hints_on_one_openrouter_key(monkeypatch):
+    for prefix in ("HOMEWORK_CHECK", "HINT"):
+        monkeypatch.setenv(f"{prefix}_PROVIDER", "openrouter")
+        monkeypatch.setenv(f"{prefix}_MODEL", "openai/gpt-6.1-terra")
+    with pytest.raises(ValueError, match="HOMEWORK_CHECK_INPUT_PRICE"):
+        ModelRegistry().get(Role.HOMEWORK_CHECK)
+    for prefix in ("HOMEWORK_CHECK", "HINT"):
+        monkeypatch.setenv(f"{prefix}_INPUT_PRICE", "1")
+        monkeypatch.setenv(f"{prefix}_OUTPUT_PRICE", "5")
+    monkeypatch.setenv("HOMEWORK_CHECK_OPENROUTER_PROVIDERS", "openai, azure")
+    monkeypatch.setenv("HOMEWORK_CHECK_REASONING", "medium")
+    monkeypatch.delenv("OPENAI_API_KEY")
+    registry = ModelRegistry()
+    check, hint = registry.require(Role.HOMEWORK_CHECK), registry.require(Role.HINT)
+    route = inner(check).settings
+    assert isinstance(route, PaidRouteSettings) and check.provider == "openrouter"
+    assert (route.providers, route.effort, route.image_detail, route.max_tokens) == (
+        ("openai", "azure"),
+        "medium",
+        "high",
+        16000,
+    )
+    assert inner(hint).settings.max_tokens == 4000 and inner(hint) is not inner(check)
+    assert route.api_key == "router-secret"

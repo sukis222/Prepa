@@ -7,8 +7,9 @@ from decimal import Decimal
 import httpx
 import pytest
 
+from prepa.agents.contracts import ImageInput
 from prepa.llm import LLMError, OpenRouterLLM, OpenRouterSettings
-from prepa.llm.openrouter import DEFAULT_MODEL, TutoringSummarySettings
+from prepa.llm.openrouter import DEFAULT_MODEL, PaidRouteSettings, TutoringSummarySettings
 from prepa.schemas.tutoring import ToolRequest
 from prepa.tutoring.summary import QuoteSelection, TutorSummarizer
 
@@ -498,3 +499,83 @@ def test_recent_summary_profile_validates_student_quote_ids(selected):
         assert result.summary.splitlines() == [f"Ученик: «{q}»" for q in (distraction, calculation)]
         assert "Модель не вернула проверенный итог" in result.text
     assert result.compact == "Пройдено: механика"
+
+
+# Paid route for one role (homework check, hints, ...) ---------------------------------
+
+
+def route(**kwargs):
+    values = {
+        "api_key": "test-secret",
+        "model": "openai/gpt-6.1-terra",
+        "prompt_price": 1.0,
+        "completion_price": 5.0,
+        "max_tokens": 16000,
+    }
+    return PaidRouteSettings(**{**values, **kwargs})
+
+
+def test_paid_route_wire_contract_caps_price_and_pins_provider():
+    bodies = []
+
+    def handler(request):
+        bodies.append(json.loads(request.content))
+        content = json.dumps({"ok": True})
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"finish_reason": "stop", "message": {"content": content}}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 2, "cost": 0.00002},
+            },
+        )
+
+    settings = route(providers=("openai",), effort="low", image_detail="high")
+    llm = OpenRouterLLM(settings, http=httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    image = ImageInput("image/png", b"\x89PNG fake")
+    assert run(llm.generate(system_prompt="s", user_prompt="u", response_schema={}, images=[image]))
+    plain = OpenRouterLLM(route(), http=httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    run(plain.generate(system_prompt="s", user_prompt="u", response_schema={}))
+    pinned, open_route = bodies
+    assert pinned["provider"] == {
+        "require_parameters": True,
+        "max_price": {"prompt": 1.0, "completion": 5.0, "request": 0},
+        "sort": "price",
+        "only": ["openai"],
+        "allow_fallbacks": False,
+    }
+    assert pinned["reasoning"] == {"effort": "low"} and "temperature" not in pinned
+    assert pinned["max_tokens"] == 16000
+    assert pinned["messages"][1]["content"][1]["image_url"]["detail"] == "high"
+    assert "only" not in open_route["provider"] and "reasoning" not in open_route
+    assert open_route["messages"][1]["content"] == "u"
+
+
+def test_paid_route_catalog_check_uses_its_price_cap():
+    def handler(request):
+        pricing = {"prompt": "0.000002", "completion": "0.000005"}
+        return httpx.Response(200, json=catalog(id="openai/gpt-6.1-terra", pricing=pricing))
+
+    llm = OpenRouterLLM(route(), http=httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    with pytest.raises(LLMError, match="price_limit"):
+        run(llm.check_model())
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"prompt_price": 0},
+        {"completion_price": float("nan")},
+        {"effort": "max"},
+        {"image_detail": "full"},
+        {"providers": ("Open AI",)},
+        {"model": "gpt-6.1-terra"},
+        {"model": "openai/gpt 6"},
+    ],
+)
+def test_paid_route_rejects_bad_settings(kwargs):
+    with pytest.raises(ValueError):
+        route(**kwargs)
+
+
+def test_paid_route_keeps_the_key_out_of_repr():
+    assert "test-secret" not in repr(route())

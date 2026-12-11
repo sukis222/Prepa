@@ -15,7 +15,12 @@ from typing import Any
 from .fallback import RateLimitFallbackLLM
 from .ollama import OllamaLLM, OllamaSettings
 from .openai import OpenAILLM, OpenAISettings
-from .openrouter import OpenRouterLLM, OpenRouterSettings, TutoringSummarySettings
+from .openrouter import (
+    OpenRouterLLM,
+    OpenRouterSettings,
+    PaidRouteSettings,
+    TutoringSummarySettings,
+)
 from .usage import Adapter, MeteredLLM, UsageBook
 
 logger = logging.getLogger(__name__)
@@ -114,8 +119,10 @@ class ModelRegistry:
 
     def _preparation(self) -> MeteredLLM:
         provider = _get("LLM_PROVIDER", "openrouter").lower()
-        if provider not in ("openrouter", "ollama", "auto"):
-            raise ValueError("LLM_PROVIDER должен быть openrouter, ollama или auto")
+        if provider not in ("openrouter", "ollama", "auto", "openai"):
+            raise ValueError("LLM_PROVIDER должен быть openrouter, ollama, auto или openai")
+        if provider == "openai":
+            return self._require(self._direct(Role.PREPARATION, "LLM", 8192, "openai"), "LLM")
         if provider == "ollama":
             local = OllamaSettings.from_env()
             return self._metered(Role.PREPARATION, self._ollama(local), "ollama", local.model)
@@ -131,12 +138,25 @@ class ModelRegistry:
         return self._metered(Role.PREPARATION, adapter, "openrouter+ollama", remote.model)
 
     def _tutoring_router(self) -> MeteredLLM:
+        provider = _get("TUTORING_ROUTER_PROVIDER", "openrouter").lower()
+        if provider != "openrouter" or _get("TUTORING_ROUTER_MODEL"):
+            llm = self._direct(Role.TUTORING_ROUTER, "TUTORING_ROUTER", 1024, provider)
+            return self._require(llm, "TUTORING_ROUTER")
+        # Default: the shared free OpenRouter model, as before.
         settings = OpenRouterSettings.from_env()
         adapter = self._openrouter(settings)
         return self._metered(Role.TUTORING_ROUTER, adapter, "openrouter", settings.model)
 
     def _tutoring_summary(self) -> MeteredLLM | None:
-        if _get("TUTORING_SUMMARIZER", "local") != "openrouter":
+        mode = _get("TUTORING_SUMMARIZER", "local")
+        if mode in ("openai", "ollama"):
+            try:
+                llm = self._direct(Role.TUTORING_SUMMARY, "TUTORING_SUMMARIZER", 1024, mode)
+                return self._require(llm, "TUTORING_SUMMARIZER")
+            except ValueError:
+                logger.warning("Invalid summary model configuration; using local quote selection")
+                return None
+        if mode != "openrouter":
             return None
         if not _get("TUTORING_SUMMARIZER_MODEL"):
             # Without a dedicated model the summary shares the free tutoring model.
@@ -151,34 +171,70 @@ class ModelRegistry:
         adapter = self._shared(("openrouter", paid), lambda: OpenRouterLLM(paid))
         return self._metered(Role.TUTORING_SUMMARY, adapter, "openrouter", paid.model)
 
-    def _direct(self, role: Role, prefix: str, max_tokens: int) -> MeteredLLM | None:
-        """A role on the direct OpenAI API or local Ollama, configured by PREFIX_* variables."""
+    @staticmethod
+    def _require(llm: MeteredLLM | None, prefix: str) -> MeteredLLM:
+        if llm is None:
+            raise ValueError(f"{prefix}_MODEL: укажите модель")
+        return llm
+
+    def _direct(
+        self, role: Role, prefix: str, max_tokens: int, provider: str | None = None
+    ) -> MeteredLLM | None:
+        """A role configured by PREFIX_* variables on OpenAI, a paid OpenRouter route or Ollama.
+
+        PREFIX_PROVIDER picks the provider unless the caller fixes it; an empty
+        PREFIX_MODEL switches the role off.
+        """
         model = _get(f"{prefix}_MODEL")
         if not model:
             return None
-        provider = _get(f"{prefix}_PROVIDER", "openai").lower()
-        if provider == "openai":
-            effort = _get(f"{prefix}_REASONING") or None
-            detail = _get(f"{prefix}_IMAGE_DETAIL", "high")
-            tokens = _get(f"{prefix}_MAX_TOKENS", str(max_tokens))
-            if effort not in (None, "minimal", "low", "medium", "high"):
-                raise ValueError(f"{prefix}_REASONING: minimal, low, medium или high")
-            if detail not in ("low", "high", "auto"):
-                raise ValueError(f"{prefix}_IMAGE_DETAIL: low, high или auto")
-            if not tokens.isdigit():
-                raise ValueError(f"{prefix}_MAX_TOKENS: целое число")
-            settings = OpenAISettings(
-                api_key=_get("OPENAI_API_KEY"),
-                model=model,
-                max_output_tokens=int(tokens),
-                reasoning_effort=effort,  # type: ignore[arg-type]
-                image_detail=detail,  # type: ignore[arg-type]
-                input_price=_float(f"{prefix}_INPUT_PRICE"),
-                output_price=_float(f"{prefix}_OUTPUT_PRICE"),
-            )
-            adapter = self._shared(("openai", settings), lambda: OpenAILLM(settings))
-            return self._metered(role, adapter, "openai", model)
+        provider = (provider or _get(f"{prefix}_PROVIDER", "openai")).lower()
         if provider == "ollama":
             local = OllamaSettings(model=model)
             return self._metered(role, self._ollama(local), "ollama", model)
-        raise ValueError(f"{prefix}_PROVIDER: openai или ollama")
+        if provider not in ("openai", "openrouter"):
+            raise ValueError(f"{prefix}_PROVIDER: openai, openrouter или ollama")
+        effort = _get(f"{prefix}_REASONING") or None
+        detail = _get(f"{prefix}_IMAGE_DETAIL", "high")
+        tokens = _get(f"{prefix}_MAX_TOKENS", str(max_tokens))
+        if effort not in (None, "minimal", "low", "medium", "high"):
+            raise ValueError(f"{prefix}_REASONING: minimal, low, medium или high")
+        if detail not in ("low", "high", "auto"):
+            raise ValueError(f"{prefix}_IMAGE_DETAIL: low, high или auto")
+        if not tokens.isdigit():
+            raise ValueError(f"{prefix}_MAX_TOKENS: целое число")
+        prices = _float(f"{prefix}_INPUT_PRICE"), _float(f"{prefix}_OUTPUT_PRICE")
+        adapter: Adapter
+        if provider == "openrouter":
+            if prices[0] is None or prices[1] is None:
+                raise ValueError(
+                    f"{prefix}_INPUT_PRICE и {prefix}_OUTPUT_PRICE обязательны для openrouter: "
+                    "это потолок цены за миллион токенов"
+                )
+            route = PaidRouteSettings(
+                api_key=_get("OPENROUTER_API_KEY"),
+                model=model,
+                max_tokens=int(tokens),
+                prompt_price=prices[0],
+                completion_price=prices[1],
+                providers=tuple(
+                    p.strip()
+                    for p in _get(f"{prefix}_OPENROUTER_PROVIDERS").split(",")
+                    if p.strip()
+                ),
+                effort=effort,
+                image_detail=detail,
+            )
+            adapter = self._shared(("openrouter", route), lambda: OpenRouterLLM(route))
+            return self._metered(role, adapter, "openrouter", model)
+        settings = OpenAISettings(
+            api_key=_get("OPENAI_API_KEY"),
+            model=model,
+            max_output_tokens=int(tokens),
+            reasoning_effort=effort,  # type: ignore[arg-type]
+            image_detail=detail,  # type: ignore[arg-type]
+            input_price=prices[0],
+            output_price=prices[1],
+        )
+        adapter = self._shared(("openai", settings), lambda: OpenAILLM(settings))
+        return self._metered(role, adapter, "openai", model)
