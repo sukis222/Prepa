@@ -156,7 +156,7 @@ class ModelRegistry:
         if provider == "openai":
             effort = _get("HOMEWORK_CHECK_REASONING") or None
             detail = _get("HOMEWORK_CHECK_IMAGE_DETAIL", "high")
-            tokens = _get("HOMEWORK_CHECK_MAX_TOKENS", "4096")
+            tokens = _get("HOMEWORK_CHECK_MAX_TOKENS", "16000")
             if effort not in (None, "minimal", "low", "medium", "high"):
                 raise ValueError("HOMEWORK_CHECK_REASONING: minimal, low, medium или high")
             if detail not in ("low", "high", "auto"):

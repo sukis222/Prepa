@@ -1,6 +1,8 @@
 """CHECK_HOMEWORK tool: photos from Telegram → model check → draft for the teacher."""
 
-from collections.abc import Awaitable, Callable
+import re
+from collections.abc import Awaitable, Callable, Mapping
+from pathlib import Path
 
 from prepa.agents.contracts import ImageInput, ImageType
 from prepa.agents.homework_checker import HomeworkChecker, feedback
@@ -28,10 +30,27 @@ def image_type(data: bytes) -> ImageType | None:
     return None
 
 
+def exam_lines(root: Path) -> dict[str, int]:
+    """FIPI card ID → exam line, from the per-line files ``output/fipi-physics/task-NN.tex``."""
+    lines: dict[str, int] = {}
+    for path in sorted((root / "output/fipi-physics").glob("task-[0-9][0-9].tex")):
+        line = int(path.stem.removeprefix("task-"))
+        text = path.read_text(encoding="utf-8")
+        for identifier in re.findall(r"(?m)^\s*\\BankTask\s*\{([^{}]+)\}", text):
+            lines.setdefault(identifier, line)
+    return lines
+
+
 class HomeworkTool:
-    def __init__(self, checker: HomeworkChecker | None, fetch: Fetch) -> None:
+    def __init__(
+        self,
+        checker: HomeworkChecker | None,
+        fetch: Fetch,
+        lines: Mapping[str, int] | None = None,
+    ) -> None:
         self.checker = checker
         self.fetch = fetch
+        self.lines = dict(lines or {})
 
     async def images(self, uploads: tuple[Upload, ...]) -> tuple[list[ImageInput], int]:
         images: list[ImageInput] = []
@@ -63,7 +82,7 @@ class HomeworkTool:
                 + MANUAL,
             )
         try:
-            check = await self.checker.check(request.tasks, request.work, images)
+            check = await self.checker.check(request.tasks, request.work, images, self.lines)
         except (AgentResponseError, LLMError, TimeoutError, ValueError):
             return ToolResult(is_stub=True, text=MANUAL)
         note = (

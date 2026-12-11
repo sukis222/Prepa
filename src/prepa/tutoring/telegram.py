@@ -24,7 +24,7 @@ from prepa.llm.images import MAX_IMAGE_BYTES
 from prepa.schemas.tutoring import ToolRequest, ToolResult, Upload
 from prepa.tutoring.assessment import AssessmentBuilder
 from prepa.tutoring.catalog import BankDocuments, LessonBuilder, LocalCatalog
-from prepa.tutoring.homework import HomeworkTool
+from prepa.tutoring.homework import HomeworkTool, exam_lines
 from prepa.tutoring.orchestrator import Orchestrator
 from prepa.tutoring.repository import PostgresWorkflow
 from prepa.tutoring.state import Notice
@@ -201,6 +201,7 @@ async def run(settings: Settings) -> None:
         homework = HomeworkTool(
             HomeworkChecker(checker_llm) if checker_llm else None,
             lambda upload: fetch_upload(bot, upload),
+            await asyncio.to_thread(exam_lines, root),
         )
         tools = build_router(
             LessonBuilder(catalog, documents),
