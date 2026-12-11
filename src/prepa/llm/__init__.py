@@ -1,5 +1,7 @@
 """Shared provider adapter."""
 
-from .openrouter import LLMError, OpenRouterLLM, OpenRouterSettings
+from .errors import LLMError
+from .openrouter import OpenRouterLLM, OpenRouterSettings
+from .roles import ModelRegistry, Role
 
-__all__ = ["LLMError", "OpenRouterLLM", "OpenRouterSettings"]
+__all__ = ["LLMError", "ModelRegistry", "OpenRouterLLM", "OpenRouterSettings", "Role"]

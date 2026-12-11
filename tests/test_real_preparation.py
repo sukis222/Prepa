@@ -275,8 +275,10 @@ def test_real_app_lifecycle_closes_provider(monkeypatch):
     bot.__aexit__ = AsyncMock()
     monkeypatch.setattr(app, "Bot", MagicMock(return_value=bot))
     llm = SimpleNamespace(aclose=AsyncMock(), check_model=AsyncMock())
-    monkeypatch.setattr(app, "OpenRouterSettings", SimpleNamespace(from_env=lambda: object()))
-    monkeypatch.setattr(app, "OpenRouterLLM", lambda _: llm)
+    monkeypatch.setenv("OPENROUTER_API_KEY", "fixture")
+    for name in ("LLM_PROVIDER", "OPENROUTER_MODEL", "OPENROUTER_BASE_URL"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr("prepa.llm.roles.OpenRouterLLM", lambda _: llm)
     reached = asyncio.Event()
 
     async def fake_work(queue, backend, docs, deliver, ids):

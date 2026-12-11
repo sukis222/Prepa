@@ -1,15 +1,15 @@
 """Explicit rate-limit fallback from the primary provider to a local adapter."""
 
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Any, Protocol
 
-from prepa.agents.contracts import StructuredLLM
+from prepa.agents.contracts import ImageInput, VisionLLM
 
-from .openrouter import LLMError
+from .errors import LLMError
 
 
-class ManagedStructuredLLM(StructuredLLM, Protocol):
+class ManagedStructuredLLM(VisionLLM, Protocol):
     async def check_model(self) -> None: ...
 
     async def aclose(self) -> None: ...
@@ -54,19 +54,27 @@ class RateLimitFallbackLLM:
             await self._activate_fallback()
 
     async def generate(
-        self, *, system_prompt: str, user_prompt: str, response_schema: dict[str, Any]
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        response_schema: dict[str, Any],
+        images: Sequence[ImageInput] = (),
     ) -> str | dict[str, Any]:
+        extra = {"images": images} if images else {}
         if self._cooldown_active():
             return await self.fallback.generate(
                 system_prompt=system_prompt,
                 user_prompt=user_prompt,
                 response_schema=response_schema,
+                **extra,
             )
         try:
             return await self.primary.generate(
                 system_prompt=system_prompt,
                 user_prompt=user_prompt,
                 response_schema=response_schema,
+                **extra,
             )
         except LLMError as error:
             if error.code != "rate_limit":
@@ -76,6 +84,7 @@ class RateLimitFallbackLLM:
                 system_prompt=system_prompt,
                 user_prompt=user_prompt,
                 response_schema=response_schema,
+                **extra,
             )
 
     async def aclose(self) -> None:

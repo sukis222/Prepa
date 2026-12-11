@@ -3,12 +3,17 @@
 import json
 import math
 import os
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
 import httpx
 
-from .openrouter import LLMError
+from prepa.agents.contracts import ImageInput
+
+from .errors import LLMError
+from .images import check_images, encoded
+from .usage import report_usage
 
 BASE_URL = "http://127.0.0.1:11434"
 
@@ -87,7 +92,12 @@ class OllamaLLM:
             raise LLMError("structured_outputs_unavailable")
 
     async def generate(
-        self, *, system_prompt: str, user_prompt: str, response_schema: dict[str, Any]
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        response_schema: dict[str, Any],
+        images: Sequence[ImageInput] = (),
     ) -> dict[str, Any]:
         schema_text = json.dumps(response_schema, ensure_ascii=False)
         instruction = (
@@ -97,13 +107,17 @@ class OllamaLLM:
         )
         if len(instruction) + len(user_prompt) > 300_000:
             raise LLMError("input_too_large")
+        check_images(images)
+        user: dict[str, Any] = {"role": "user", "content": user_prompt}
+        if images:
+            user["images"] = [encoded(image) for image in images]
         result = await self._request(
             "/api/chat",
             {
                 "model": self.settings.model,
                 "messages": [
                     {"role": "system", "content": instruction},
-                    {"role": "user", "content": user_prompt},
+                    user,
                 ],
                 "format": response_schema,
                 "stream": False,
@@ -114,6 +128,12 @@ class OllamaLLM:
                     "num_ctx": self.settings.context_tokens,
                 },
             },
+        )
+        # A local model has no per-call price.
+        report_usage(
+            input_tokens=result.get("prompt_eval_count"),
+            output_tokens=result.get("eval_count"),
+            cost_usd=0,
         )
         if result.get("done") is not True:
             raise LLMError("incomplete_response")

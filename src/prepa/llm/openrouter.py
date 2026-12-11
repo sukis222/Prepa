@@ -4,12 +4,19 @@ import json
 import math
 import os
 import re
+from collections.abc import Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
-from typing import Any, ClassVar, Literal
+from typing import Any, ClassVar
 
 import httpx
+
+from prepa.agents.contracts import ImageInput
+
+from .errors import LLMError as LLMError  # re-exported for existing imports
+from .images import check_images, user_content
+from .usage import report_usage
 
 DEFAULT_MODEL = "dots-studio/dots-3-note-preview:free"
 BASE_URL = "https://openrouter.ai/api/v1"
@@ -22,24 +29,6 @@ _SUMMARY_ROUTES = {
     "openai/gpt-4.1": (("azure", "openai"), 2.00, 8.00),
     _SONNET_SUMMARY_MODEL: (("amazon-bedrock/global", "anthropic", "azure/global"), 3.00, 15.00),
 }
-FinishReason = Literal["stop", "length", "content_filter", "tool_calls", "error", "unknown"]
-
-
-class LLMError(RuntimeError):
-    """Sanitized provider failure. Never includes a key, prompt or provider response."""
-
-    def __init__(self, code: str, *, finish_reason: object = None) -> None:
-        self.code = code
-        self.finish_reason: FinishReason | None = None
-        if finish_reason is not None:
-            # Only normalized public enums may cross the provider error boundary.
-            # Never preserve native_finish_reason, response content or arbitrary strings.
-            match finish_reason:
-                case "stop" | "length" | "content_filter" | "tool_calls" | "error":
-                    self.finish_reason = finish_reason
-                case _:
-                    self.finish_reason = "unknown"
-        super().__init__(f"OpenRouter: {code}")
 
 
 @dataclass(frozen=True)
@@ -210,7 +199,12 @@ class OpenRouterLLM:
         raise LLMError("model_unavailable")
 
     async def generate(
-        self, *, system_prompt: str, user_prompt: str, response_schema: dict[str, Any]
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        response_schema: dict[str, Any],
+        images: Sequence[ImageInput] = (),
     ) -> dict[str, Any]:
         paid_summary = isinstance(self.settings, TutoringSummarySettings)
         low_effort = paid_summary and self.settings.model == _LOW_EFFORT_SUMMARY_MODEL
@@ -237,6 +231,7 @@ class OpenRouterLLM:
         )
         if len(instruction) + len(user_prompt) > 300_000:
             raise LLMError("input_too_large")
+        check_images(images)
         if paid_summary:
             await self.check_model()
         sampling: dict[str, Any] = {"temperature": 0.2}
@@ -252,7 +247,7 @@ class OpenRouterLLM:
                 "model": self.settings.model,
                 "messages": [
                     {"role": "system", "content": instruction},
-                    {"role": "user", "content": user_prompt},
+                    {"role": "user", "content": user_content(user_prompt, images)},
                 ],
                 "max_tokens": self.settings.max_tokens,
                 **sampling,
@@ -269,6 +264,13 @@ class OpenRouterLLM:
                 },
             },
         )
+        usage = result.get("usage")
+        if isinstance(usage, dict):
+            report_usage(
+                input_tokens=usage.get("prompt_tokens"),
+                output_tokens=usage.get("completion_tokens"),
+                cost_usd=usage.get("cost"),
+            )
         try:
             choice = result["choices"][0]
             if choice["finish_reason"] != "stop":

@@ -4,7 +4,7 @@ import asyncio
 import base64
 import logging
 import os
-from contextlib import AsyncExitStack, suppress
+from contextlib import suppress
 from io import BytesIO
 from pathlib import Path
 
@@ -18,8 +18,7 @@ from aiogram.types import (
 )
 
 from prepa.bot.settings import Settings
-from prepa.llm import OpenRouterLLM, OpenRouterSettings
-from prepa.llm.openrouter import TutoringSummarySettings
+from prepa.llm import ModelRegistry, Role
 from prepa.schemas.tutoring import ToolRequest, ToolResult, Upload
 from prepa.tutoring.assessment import AssessmentBuilder
 from prepa.tutoring.catalog import BankDocuments, LessonBuilder, LocalCatalog
@@ -168,34 +167,16 @@ async def run(settings: Settings) -> None:
     )
     repository = PostgresWorkflow(settings.database_url)
     classify_intent = os.environ.get("TUTORING_ROUTER") == "llm"
-    model_summary = os.environ.get("TUTORING_SUMMARIZER", "local") == "openrouter"
-    dedicated_summary = model_summary and bool(
-        os.environ.get("TUTORING_SUMMARIZER_MODEL", "").strip()
-    )
-    async with Bot(settings.token) as bot, AsyncExitStack() as cleanup:
-        llm = None
-        if classify_intent or (model_summary and not dedicated_summary):
-            llm = OpenRouterLLM(OpenRouterSettings.from_env())
-            cleanup.push_async_callback(llm.aclose)
-        summary_llm = llm if model_summary else None
-        if dedicated_summary:
-            try:
-                summary_config = TutoringSummarySettings.from_env()
-            except ValueError:
-                logger.warning(
-                    "Invalid dedicated summary configuration; using local quote selection"
-                )
-                summary_llm = None
-            else:
-                summary_llm = OpenRouterLLM(summary_config)
-                cleanup.push_async_callback(summary_llm.aclose)
+    async with Bot(settings.token) as bot, ModelRegistry() as models:
+        llm = models.get(Role.TUTORING_ROUTER) if classify_intent else None
+        summary_llm = models.get(Role.TUTORING_SUMMARY)
         account = await bot.get_me()
         service = Orchestrator(
             repository,
             settings.teacher_ids,
             account.username or "",
             topics,
-            llm if classify_intent else None,
+            llm,
         )
         documents = BankDocuments(root, engine=os.environ.get("LATEX_ENGINE", "xelatex"))
         summarizer = TutorSummarizer(summary_llm)
