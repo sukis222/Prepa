@@ -20,8 +20,9 @@ from prepa.agents.homework_checker.agent import (
 )
 from prepa.agents.runtime import AgentResponseError
 from prepa.llm import LLMError
+from prepa.llm.images import MAX_IMAGES
 from prepa.schemas.tutoring import TaskCard, ToolRequest, Upload
-from prepa.tutoring import telegram
+from prepa.tutoring import homework, telegram
 from prepa.tutoring.homework import MANUAL, HomeworkTool, exam_lines, image_type
 
 JPEG = b"\xff\xd8\xff\xe0 fake jpeg"
@@ -183,12 +184,18 @@ def test_tool_downloads_supported_images_and_reports_skipped():
     assert fetch.await_count == 4  # the voice message is never downloaded
 
 
-def test_tool_keeps_at_most_eight_images():
+def test_model_accepts_every_attachment_of_one_submission():
+    limit = ToolRequest.model_fields["uploads"].metadata[0].max_length
+    assert MAX_IMAGES == limit == 10
+
+
+def test_tool_keeps_at_most_max_images(monkeypatch):
+    monkeypatch.setattr(homework, "MAX_IMAGES", 3)
     fetch = AsyncMock(return_value=JPEG)
     model = Model(GOOD)
-    uploads = tuple(Upload(kind="photo", file_id=str(i)) for i in range(10))
+    uploads = tuple(Upload(kind="photo", file_id=str(i)) for i in range(5))
     result = run(HomeworkTool(HomeworkChecker(model), fetch)(request(uploads=uploads)))
-    assert len(model.calls[0]["images"]) == 8 and "вложений: 2" in result.text
+    assert len(model.calls[0]["images"]) == 3 and "вложений: 2" in result.text
 
 
 @pytest.mark.parametrize(

@@ -253,7 +253,7 @@ def test_report_usage_ignores_invalid_values_and_calls_outside_metering():
 @pytest.mark.parametrize(
     ("images", "code"),
     [
-        ([PNG] * 9, "too_many_images"),
+        ([PNG] * 11, "too_many_images"),
         ([ImageInput("image/gif", b"x")], "invalid_image"),  # type: ignore[arg-type]
         ([ImageInput("image/png", b"")], "invalid_image"),
         ([ImageInput("image/png", b"x" * (MAX_IMAGE_BYTES + 1))], "image_too_large"),

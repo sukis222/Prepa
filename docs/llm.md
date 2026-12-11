@@ -63,5 +63,5 @@ output_tokens=412 cost_usd=0.006980 latency_s=4.12
 
 ## Картинки
 
-`images=[ImageInput("image/jpeg", data)]`: PNG, JPEG или WebP, до 8 картинок по 8 МБ.
+`images=[ImageInput("image/jpeg", data)]`: PNG, JPEG или WebP, до 10 картинок по 8 МБ.
 Лимиты проверяются до отправки. Без картинок запрос не меняется.

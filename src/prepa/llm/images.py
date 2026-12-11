@@ -8,7 +8,7 @@ from prepa.agents.contracts import ImageInput
 
 from .errors import LLMError
 
-MAX_IMAGES = 8
+MAX_IMAGES = 10  # one homework submission holds up to 10 attachments
 MAX_IMAGE_BYTES = 8_000_000
 MEDIA_TYPES = {"image/png", "image/jpeg", "image/webp"}
 
