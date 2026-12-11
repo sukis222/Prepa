@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from aiogram.exceptions import TelegramBadRequest
 
 from prepa.agents.contracts import ImageInput
 from prepa.agents.homework_checker import HomeworkChecker, feedback
@@ -220,6 +221,8 @@ def test_fetch_upload_downloads_small_files_only():
     bot.download_file.side_effect = lambda path, destination: destination.write(JPEG)
     assert run(telegram.fetch_upload(bot, Upload(kind="photo", file_id="a"))) == JPEG
     bot.get_file.return_value = SimpleNamespace(file_path="remote/photo", file_size=9_000_000)
+    assert run(telegram.fetch_upload(bot, Upload(kind="photo", file_id="a"))) is None
+    bot.get_file.side_effect = TelegramBadRequest(method=None, message="file is too old")
     assert run(telegram.fetch_upload(bot, Upload(kind="photo", file_id="a"))) is None
 
 

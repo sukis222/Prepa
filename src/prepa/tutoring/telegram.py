@@ -9,6 +9,7 @@ from io import BytesIO
 from pathlib import Path
 
 from aiogram import Bot, Dispatcher, Router
+from aiogram.exceptions import TelegramAPIError
 from aiogram.types import (
     BufferedInputFile,
     CallbackQuery,
@@ -163,12 +164,18 @@ async def summarize_transcript(
 
 
 async def fetch_upload(bot: Bot, upload: Upload) -> bytes | None:
-    """Download one attachment of an authorized homework job; None when it is too large."""
-    file = await bot.get_file(upload.file_id)
-    if not file.file_path or file.file_size is None or file.file_size > MAX_IMAGE_BYTES:
+    """Download one attachment of an authorized homework job.
+
+    None when it is too large or Telegram no longer serves it: the checker skips it.
+    """
+    try:
+        file = await bot.get_file(upload.file_id)
+        if not file.file_path or file.file_size is None or file.file_size > MAX_IMAGE_BYTES:
+            return None
+        buffer = BytesIO()
+        await bot.download_file(file.file_path, destination=buffer)
+    except TelegramAPIError:
         return None
-    buffer = BytesIO()
-    await bot.download_file(file.file_path, destination=buffer)
     return buffer.getvalue()
 
 
