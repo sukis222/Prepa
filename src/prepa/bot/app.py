@@ -114,6 +114,11 @@ def create_router(service: DialogService, summary_service: SummaryDialog | None 
 
 
 async def run(settings: Settings) -> None:
+    if os.environ.get("BOT_WORKFLOW", "legacy") == "tutoring":
+        from prepa.tutoring.telegram import run as run_tutoring
+
+        await run_tutoring(settings)
+        return
     repository = PostgresRepository(settings.database_url)
     await repository.check()
     mode = settings.preparation_mode if settings.preparation_mode != "off" else None

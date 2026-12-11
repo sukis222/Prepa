@@ -9,7 +9,11 @@
 *.egg-info
 build
 dist
-output
+output/*
+!output/topics/
+!output/fipi-physics/
+output/**/_run/
+output/**/*.pdf
 data
 tests
 integration_tests

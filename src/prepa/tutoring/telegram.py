@@ -1,0 +1,174 @@
+"""Thin aiogram transport for both roles. All authority is checked by the orchestrator."""
+
+import asyncio
+import base64
+import logging
+import os
+from contextlib import suppress
+from pathlib import Path
+
+from aiogram import Bot, Dispatcher, Router
+from aiogram.types import (
+    BufferedInputFile,
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+)
+
+from prepa.bot.settings import Settings
+from prepa.llm import OpenRouterLLM, OpenRouterSettings
+from prepa.schemas.tutoring import Upload
+from prepa.tutoring.catalog import BankDocuments, LessonBuilder, LocalCatalog
+from prepa.tutoring.orchestrator import Orchestrator
+from prepa.tutoring.repository import PostgresWorkflow
+from prepa.tutoring.state import Notice
+from prepa.tutoring.tools import build_router
+from prepa.tutoring.worker import Worker
+
+logger = logging.getLogger(__name__)
+
+
+async def deliver(bot: Bot, item: Notice) -> None:
+    keyboard = (
+        InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(text=label, callback_data=command)]
+                for label, command in item.buttons
+            ]
+        )
+        if item.buttons
+        else None
+    )
+    for offset in range(0, len(item.text), 2000):
+        await bot.send_message(
+            item.recipient,
+            item.text[offset : offset + 2000],
+            reply_markup=keyboard if offset + 2000 >= len(item.text) else None,
+        )
+    for file in item.files:
+        await bot.send_document(
+            item.recipient,
+            BufferedInputFile(
+                base64.b64decode(file.content_base64, validate=True), filename=file.name
+            ),
+        )
+    for upload in item.uploads:
+        if upload.kind == "photo":
+            await bot.send_photo(item.recipient, upload.file_id)
+        elif upload.kind == "audio":
+            await bot.send_audio(item.recipient, upload.file_id)
+        elif upload.kind == "voice":
+            await bot.send_voice(item.recipient, upload.file_id)
+        else:
+            await bot.send_document(item.recipient, upload.file_id)
+
+
+def create_router(service: Orchestrator) -> Router:
+    router = Router(name="tutoring")
+
+    @router.message()
+    async def message_handler(message: Message) -> None:
+        if message.chat.type != "private" or message.from_user is None:
+            await message.answer("Работа доступна только в личном чате с ботом.")
+            return
+        uploads: tuple[Upload, ...] = ()
+        text = message.text or message.caption or ""
+        if message.photo:
+            uploads = (Upload(kind="photo", file_id=message.photo[-1].file_id),)
+        elif message.document:
+            uploads = (
+                Upload(
+                    kind="document",
+                    file_id=message.document.file_id,
+                    name=(message.document.file_name or "document")[:150],
+                ),
+            )
+        elif message.audio:
+            uploads = (Upload(kind="audio", file_id=message.audio.file_id),)
+        elif message.voice:
+            uploads = (Upload(kind="voice", file_id=message.voice.file_id),)
+        if not text and not uploads:
+            await message.answer("Пришлите текст, фото, документ или запись занятия.")
+            return
+        try:
+            response = await service.handle(
+                message.from_user.id,
+                text,
+                event_id=f"message:{message.chat.id}:{message.message_id}",
+                username=message.from_user.username or "",
+                uploads=uploads,
+            )
+        except Exception:
+            logger.warning("Tutoring message failed")
+            await message.answer("Запрос не обработан. Повторите позже; /help — команды.")
+            return
+        if response:
+            await message.answer(response)
+
+    @router.callback_query()
+    async def callback_handler(callback: CallbackQuery) -> None:
+        if not isinstance(callback.message, Message) or callback.message.chat.type != "private":
+            await callback.answer("Откройте личный чат с ботом.")
+            return
+        await callback.answer()
+        try:
+            response = await service.handle(
+                callback.from_user.id,
+                callback.data or "/help",
+                event_id="callback:" + callback.id,
+                username=callback.from_user.username or "",
+            )
+        except Exception:
+            response = "Не удалось выполнить действие. Повторите позже."
+        if response:
+            await callback.message.answer(response)
+
+    return router
+
+
+async def run(settings: Settings) -> None:
+    root = await asyncio.to_thread(Path(os.environ.get("KNOWLEDGE_ROOT", ".")).resolve)
+    catalog = LocalCatalog(root)
+    topics = "Темы ручной базы (можно вводить код):\n" + "\n".join(
+        dict.fromkeys(title for title, _ in catalog.topics())
+    )
+    repository = PostgresWorkflow(settings.database_url)
+    # Optional intent classifier; never required for commands or offline local selection.
+    llm = (
+        OpenRouterLLM(OpenRouterSettings.from_env())
+        if os.environ.get("TUTORING_ROUTER") == "llm"
+        else None
+    )
+    async with Bot(settings.token) as bot:
+        account = await bot.get_me()
+        service = Orchestrator(
+            repository, settings.teacher_ids, account.username or "", topics, llm
+        )
+        builder = LessonBuilder(
+            catalog, BankDocuments(root, engine=os.environ.get("LATEX_ENGINE", "xelatex"))
+        )
+        worker = Worker(
+            repository, build_router(builder), lambda item: deliver(bot, item), settings.teacher_ids
+        )
+        dispatcher = Dispatcher()
+        dispatcher.include_router(create_router(service))
+        jobs, outbox = (
+            asyncio.create_task(worker.run_jobs()),
+            asyncio.create_task(worker.run_outbox()),
+        )
+        try:
+            await dispatcher.start_polling(
+                bot,
+                allowed_updates=["message", "callback_query"],
+                handle_as_tasks=False,
+                close_bot_session=False,
+            )
+        finally:
+            for task in (jobs, outbox):
+                task.cancel()
+            for task in (jobs, outbox):
+                with suppress(asyncio.CancelledError):
+                    await task
+            if llm:
+                await llm.aclose()
