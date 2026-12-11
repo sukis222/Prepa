@@ -4,7 +4,8 @@ import asyncio
 import base64
 import logging
 import os
-from contextlib import suppress
+from contextlib import AsyncExitStack, suppress
+from io import BytesIO
 from pathlib import Path
 
 from aiogram import Bot, Dispatcher, Router
@@ -18,11 +19,14 @@ from aiogram.types import (
 
 from prepa.bot.settings import Settings
 from prepa.llm import OpenRouterLLM, OpenRouterSettings
-from prepa.schemas.tutoring import Upload
+from prepa.llm.openrouter import TutoringSummarySettings
+from prepa.schemas.tutoring import ToolRequest, ToolResult, Upload
+from prepa.tutoring.assessment import AssessmentBuilder
 from prepa.tutoring.catalog import BankDocuments, LessonBuilder, LocalCatalog
 from prepa.tutoring.orchestrator import Orchestrator
 from prepa.tutoring.repository import PostgresWorkflow
 from prepa.tutoring.state import Notice
+from prepa.tutoring.summary import TutorSummarizer
 from prepa.tutoring.tools import build_router
 from prepa.tutoring.worker import Worker
 
@@ -127,6 +131,35 @@ def create_router(service: Orchestrator) -> Router:
     return router
 
 
+async def summarize_transcript(
+    bot: Bot, summarizer: TutorSummarizer, request: ToolRequest
+) -> ToolResult:
+    if not request.uploads:
+        return await summarizer(request)
+    upload = request.uploads[0]
+    if (
+        len(request.uploads) != 1
+        or upload.kind != "document"
+        or Path(upload.name).suffix.casefold() not in {".txt", ".srt", ".vtt"}
+    ):
+        return ToolResult(text="Пришлите готовую расшифровку текстом или одним файлом TXT/SRT/VTT.")
+    file = await bot.get_file(upload.file_id)
+    if not file.file_path or file.file_size is None or file.file_size > 400003:
+        return ToolResult(text="Пришлите расшифровку в UTF-8 длиной до 100000 символов.")
+    # Only an authorized summary job reaches this download. A Telegram caption is
+    # a label for the file and must not become part of the student's transcript.
+    buffer = BytesIO()
+    await bot.download_file(file.file_path, destination=buffer)
+    try:
+        text = buffer.getvalue().decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return ToolResult(text="Сохраните текст расшифровки в кодировке UTF-8 и повторите.")
+    if len(text) > 100000 or "\x00" in text:
+        return ToolResult(text="Нужен текстовый файл длиной до 100000 символов.")
+    parsed = ToolRequest.model_validate({**request.model_dump(), "work": text, "uploads": ()})
+    return await summarizer(parsed)
+
+
 async def run(settings: Settings) -> None:
     root = await asyncio.to_thread(Path(os.environ.get("KNOWLEDGE_ROOT", ".")).resolve)
     catalog = LocalCatalog(root)
@@ -134,23 +167,48 @@ async def run(settings: Settings) -> None:
         dict.fromkeys(title for title, _ in catalog.topics())
     )
     repository = PostgresWorkflow(settings.database_url)
-    # Optional intent classifier; never required for commands or offline local selection.
-    llm = (
-        OpenRouterLLM(OpenRouterSettings.from_env())
-        if os.environ.get("TUTORING_ROUTER") == "llm"
-        else None
+    classify_intent = os.environ.get("TUTORING_ROUTER") == "llm"
+    model_summary = os.environ.get("TUTORING_SUMMARIZER", "local") == "openrouter"
+    dedicated_summary = model_summary and bool(
+        os.environ.get("TUTORING_SUMMARIZER_MODEL", "").strip()
     )
-    async with Bot(settings.token) as bot:
+    async with Bot(settings.token) as bot, AsyncExitStack() as cleanup:
+        llm = None
+        if classify_intent or (model_summary and not dedicated_summary):
+            llm = OpenRouterLLM(OpenRouterSettings.from_env())
+            cleanup.push_async_callback(llm.aclose)
+        summary_llm = llm if model_summary else None
+        if dedicated_summary:
+            try:
+                summary_config = TutoringSummarySettings.from_env()
+            except ValueError:
+                logger.warning(
+                    "Invalid dedicated summary configuration; using local quote selection"
+                )
+                summary_llm = None
+            else:
+                summary_llm = OpenRouterLLM(summary_config)
+                cleanup.push_async_callback(summary_llm.aclose)
         account = await bot.get_me()
         service = Orchestrator(
-            repository, settings.teacher_ids, account.username or "", topics, llm
+            repository,
+            settings.teacher_ids,
+            account.username or "",
+            topics,
+            llm if classify_intent else None,
         )
-        builder = LessonBuilder(
-            catalog, BankDocuments(root, engine=os.environ.get("LATEX_ENGINE", "xelatex"))
+        documents = BankDocuments(root, engine=os.environ.get("LATEX_ENGINE", "xelatex"))
+        summarizer = TutorSummarizer(summary_llm)
+
+        async def summary_job(request: ToolRequest) -> ToolResult:
+            return await summarize_transcript(bot, summarizer, request)
+
+        tools = build_router(
+            LessonBuilder(catalog, documents),
+            examiner=AssessmentBuilder(catalog, documents),
+            summarizer=summary_job,
         )
-        worker = Worker(
-            repository, build_router(builder), lambda item: deliver(bot, item), settings.teacher_ids
-        )
+        worker = Worker(repository, tools, lambda item: deliver(bot, item), settings.teacher_ids)
         dispatcher = Dispatcher()
         dispatcher.include_router(create_router(service))
         jobs, outbox = (
@@ -170,5 +228,3 @@ async def run(settings: Settings) -> None:
             for task in (jobs, outbox):
                 with suppress(asyncio.CancelledError):
                     await task
-            if llm:
-                await llm.aclose()

@@ -1,9 +1,14 @@
 """Composition root for independently replaceable agents; stubs never invent grades."""
 
+import os
 from collections.abc import Awaitable, Callable
+from pathlib import Path
 
 from prepa.agents.orchestrator.router import AgentAction, AgentRouter
 from prepa.schemas.tutoring import ToolRequest, ToolResult
+from prepa.tutoring.assessment import AssessmentBuilder
+from prepa.tutoring.catalog import BankDocuments, LocalCatalog
+from prepa.tutoring.summary import TutorSummarizer
 
 Handler = Callable[[ToolRequest], Awaitable[ToolResult]]
 
@@ -25,36 +30,26 @@ async def hint(request: ToolRequest) -> ToolResult:
     )
 
 
-async def assessment(request: ToolRequest) -> ToolResult:
-    return ToolResult(
-        is_stub=True,
-        text="ЗАГЛУШКА проверочной: подтверждённый краткий контекст "
-        "передан инструменту. Задачи не созданы; выдача ученику недоступна.",
-    )
-
-
-async def summarize(request: ToolRequest) -> ToolResult:
-    return ToolResult(
-        is_stub=True,
-        text="ЗАГЛУШКА суммаризатора. Распознавание записи и анализ "
-        "не выполнялись. Введите проверенный итог и краткий контекст вручную.",
-    )
-
-
 def build_router(
     lesson: Handler,
     *,
     checker: Handler = check_homework,
     coach: Handler = hint,
-    examiner: Handler = assessment,
-    summarizer: Handler = summarize,
+    examiner: Handler | None = None,
+    summarizer: Handler | None = None,
 ) -> AgentRouter[ToolRequest, ToolResult]:
+    if examiner is None:
+        root = Path(os.environ.get("KNOWLEDGE_ROOT", "."))
+        examiner = AssessmentBuilder(
+            LocalCatalog(root),
+            BankDocuments(root, engine=os.environ.get("LATEX_ENGINE", "xelatex")),
+        )
     return AgentRouter(
         {
             AgentAction.BUILD_LESSON: lesson,
             AgentAction.CHECK_HOMEWORK: checker,
             AgentAction.GIVE_HINT: coach,
             AgentAction.BUILD_ASSESSMENT: examiner,
-            AgentAction.SUMMARIZE_LESSON: summarizer,
+            AgentAction.SUMMARIZE_LESSON: summarizer or TutorSummarizer(),
         }
     )

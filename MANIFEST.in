@@ -1,5 +1,10 @@
 include README.md AGENTS.md .env.example
 recursive-include docs *.md
+recursive-include docs/experiments *.jsonl *.json.gz
+include integration_tests/tutoring_local_models.py integration_tests/tutoring_openrouter_models.py integration_tests/tutoring_assessment_bank.py integration_tests/tutoring_assessment_context.py integration_tests/tutoring_quote_report.py integration_tests/tutoring_quote_controls.py
+include integration_tests/fixtures/tutoring_quote_benchmark.json
+recursive-include integration_tests/fixtures tutoring_quote_prompt_*.txt
+recursive-include docs/experiments tutoring-quote-*.png
 recursive-include examples *.py
 recursive-include data/demo *.json *.md
 recursive-include tests *.py *.md *.html

@@ -9,7 +9,8 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from aiogram.types import Chat, Message
 
-from prepa.schemas.tutoring import StoredFile, Upload
+from prepa.agents.orchestrator.router import AgentAction
+from prepa.schemas.tutoring import StoredFile, ToolRequest, Upload
 from prepa.tutoring import telegram
 from prepa.tutoring.repository import PostgresWorkflow
 from prepa.tutoring.state import Notice
@@ -138,8 +139,10 @@ def test_pg_transaction_and_lookups(monkeypatch):
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("use_llm", [False, True])
-def test_startup_shutdown(monkeypatch, use_llm):
+@pytest.mark.parametrize("use_router", [False, True])
+@pytest.mark.parametrize("use_summarizer", [False, True])
+@pytest.mark.parametrize("dedicated", ["", "benchmark/confirmed-model", "openrouter/auto"])
+def test_startup_shutdown(monkeypatch, use_router, use_summarizer, dedicated):
     async def scenario():
         bot = AsyncMock()
         bot.get_me.return_value = SimpleNamespace(username="bot")
@@ -151,13 +154,131 @@ def test_startup_shutdown(monkeypatch, use_llm):
         monkeypatch.setattr(telegram.LocalCatalog, "topics", lambda _: [])
         monkeypatch.setattr(telegram.Worker, "run_jobs", AsyncMock())
         monkeypatch.setattr(telegram.Worker, "run_outbox", AsyncMock())
-        llm = SimpleNamespace(aclose=AsyncMock())
-        monkeypatch.setattr(telegram, "OpenRouterLLM", lambda _: llm)
-        monkeypatch.setattr(telegram.OpenRouterSettings, "from_env", lambda: None)
-        monkeypatch.setenv("TUTORING_ROUTER", "llm" if use_llm else "commands")
+        create_router = MagicMock(wraps=telegram.create_router)
+        worker_factory = MagicMock(wraps=telegram.Worker)
+        monkeypatch.setattr(telegram, "create_router", create_router)
+        monkeypatch.setattr(telegram, "Worker", worker_factory)
+        llm = SimpleNamespace(
+            aclose=AsyncMock(), generate=AsyncMock(return_value={"selected": [1]})
+        )
+        paid = SimpleNamespace(
+            aclose=AsyncMock(), generate=AsyncMock(return_value={"selected": [1]})
+        )
+        monkeypatch.setenv("OPENROUTER_API_KEY", "fixture")
+        monkeypatch.delenv("OPENROUTER_MODEL", raising=False)
+        monkeypatch.delenv("TUTORING_SUMMARIZER_MODEL", raising=False)
+        if dedicated:
+            monkeypatch.setenv("TUTORING_SUMMARIZER_MODEL", dedicated)
+        llm_factory = MagicMock(
+            side_effect=lambda config: (
+                paid if isinstance(config, telegram.TutoringSummarySettings) else llm
+            )
+        )
+        monkeypatch.setattr(telegram, "OpenRouterLLM", llm_factory)
+        monkeypatch.setenv("TUTORING_ROUTER", "llm" if use_router else "commands")
+        monkeypatch.delenv("TUTORING_SUMMARIZER", raising=False)
+        if use_summarizer:
+            monkeypatch.setenv("TUTORING_SUMMARIZER", "openrouter")
+
+        async def submit_summary(*args, **kwargs):
+            tools = worker_factory.call_args.args[1]
+            response = await tools.dispatch(
+                AgentAction.SUMMARIZE_LESSON,
+                ToolRequest(request_id="job", work="Ученик: Я путаю единицы давления."),
+            )
+            assert "«Я путаю единицы давления.»" in response.summary
+            assert ("отобранным моделью" in response.text) == (
+                use_summarizer and dedicated != "openrouter/auto"
+            )
+
+        dispatcher.start_polling.side_effect = submit_summary
         await telegram.run(SimpleNamespace(database_url="unused", token="token", teacher_ids=None))
         dispatcher.start_polling.assert_awaited_once()
-        if use_llm:
-            llm.aclose.assert_awaited_once()
+        assert create_router.call_args.args[0].llm is (llm if use_router else None)
+        assert llm.generate.await_count == int(use_summarizer and not dedicated)
+        assert paid.generate.await_count == int(
+            use_summarizer and dedicated == "benchmark/confirmed-model"
+        )
+        assert llm.aclose.await_count == int(use_router or (use_summarizer and not dedicated))
+        assert paid.aclose.await_count == int(
+            use_summarizer and dedicated == "benchmark/confirmed-model"
+        )
+        assert llm_factory.call_count == paid.aclose.await_count + llm.aclose.await_count
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    ("name", "source"),
+    [
+        ("lesson.TXT", "Ученик: Я путаю единицы давления."),
+        ("zoom.srt", "1\r\n00:00:00,000 --> 00:00:02,000\r\nУченик: Я путаю единицы давления."),
+        (
+            "zoom.vtt",
+            "WEBVTT\n\n00:00:00.000 --> 00:00:02.000\n<v Ученик>Я путаю единицы давления.",
+        ),
+    ],
+    ids=["txt", "srt", "vtt"],
+)
+def test_transcript_file_is_the_only_source(name, source):
+    content = source.encode("utf-8-sig")
+    bot = AsyncMock()
+    bot.get_file.return_value = SimpleNamespace(file_path="remote/document", file_size=len(content))
+    bot.download_file.side_effect = lambda path, destination: destination.write(content)
+    summarize = AsyncMock(wraps=telegram.TutorSummarizer().__call__)
+    caption = "Ученик: Я уже всё умею и путаю формулы."
+    request = ToolRequest(
+        request_id="job",
+        work=caption,
+        student_context="Пройдено: механика",
+        uploads=(Upload(kind="document", name=name, file_id="doc-id"),),
+    )
+    result = asyncio.run(telegram.summarize_transcript(bot, summarize, request))
+    bot.get_file.assert_awaited_once_with("doc-id")
+    parsed = summarize.await_args.args[0]
+    assert (
+        parsed.work == source
+        and not parsed.uploads
+        and parsed.student_context == request.student_context
+    )
+    assert "Я путаю единицы давления" in result.summary and caption not in result.summary
+
+
+@pytest.mark.parametrize(
+    ("name", "kind", "count", "path", "size", "content", "download"),
+    [
+        ("lesson.pdf", "document", 1, "doc", 0, b"", False),
+        ("lesson.txt", "audio", 1, "doc", 0, b"", False),
+        ("lesson.txt", "document", 2, "doc", 0, b"", False),
+        ("lesson.txt", "document", 1, None, 100, b"", False),
+        ("lesson.txt", "document", 1, "doc", None, b"", False),
+        ("lesson.txt", "document", 1, "doc", 400004, b"", False),
+        ("lesson.txt", "document", 1, "doc", 1, b"\xff", True),
+        ("lesson.txt", "document", 1, "doc", 1, b"\0", True),
+        ("lesson.txt", "document", 1, "doc", 100001, b"x" * 100001, True),
+    ],
+    ids=[
+        "pdf",
+        "audio",
+        "two-files",
+        "no-path",
+        "no-size",
+        "byte-limit",
+        "encoding",
+        "nul",
+        "char-limit",
+    ],
+)
+def test_invalid_transcript_files_never_reach_the_model(
+    name, kind, count, path, size, content, download
+):
+    bot = AsyncMock()
+    bot.get_file.return_value = SimpleNamespace(file_path=path, file_size=size)
+    bot.download_file.side_effect = lambda path, destination: destination.write(content)
+    summarize = AsyncMock()
+    uploads = (Upload(kind=kind, name=name, file_id="doc-id"),) * count
+    request = ToolRequest(request_id="job", uploads=uploads)
+    result = asyncio.run(telegram.summarize_transcript(bot, summarize, request))
+    assert result.text and not result.summary
+    assert bool(bot.download_file.await_count) == download
+    summarize.assert_not_awaited()

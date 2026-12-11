@@ -1,16 +1,27 @@
-"""Bounded, free-only OpenRouter StructuredLLM adapter; no hidden model retries."""
+"""Bounded OpenRouter adapter. Shared workflows use explicit free models."""
 
 import json
 import math
 import os
+import re
+from copy import deepcopy
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
-from typing import Any, Literal
+from typing import Any, ClassVar, Literal
 
 import httpx
 
 DEFAULT_MODEL = "dots-studio/dots-3-note-preview:free"
 BASE_URL = "https://openrouter.ai/api/v1"
+# Provider slugs and USD per million input/output tokens used in the tutoring experiments.
+_SONNET_SUMMARY_MODEL = "anthropic/claude-sonnet-4.6"
+_LOW_EFFORT_SUMMARY_MODEL = "openai/gpt-6.1-terra"
+_SUMMARY_ROUTES = {
+    _LOW_EFFORT_SUMMARY_MODEL: (("google-vertex/global",), 1.0, 5.0),
+    "openai/gpt-4.1-mini": (("azure", "openai"), 0.40, 1.60),
+    "openai/gpt-4.1": (("azure", "openai"), 2.00, 8.00),
+    _SONNET_SUMMARY_MODEL: (("amazon-bedrock/global", "anthropic", "azure/global"), 3.00, 15.00),
+}
 FinishReason = Literal["stop", "length", "content_filter", "tool_calls", "error", "unknown"]
 
 
@@ -33,6 +44,10 @@ class LLMError(RuntimeError):
 
 @dataclass(frozen=True)
 class OpenRouterSettings:
+    # USD per million tokens, the unit of provider.max_price.
+    max_prompt_price: ClassVar[float] = 0
+    max_completion_price: ClassVar[float] = 0
+
     api_key: str = field(repr=False)
     model: str = DEFAULT_MODEL
     timeout_seconds: float = 120
@@ -44,12 +59,15 @@ class OpenRouterSettings:
             raise ValueError("OPENROUTER_REASONING: default или off")
         if not self.api_key.strip():
             raise ValueError("Задайте OPENROUTER_API_KEY для PREPARATION_MODE=real")
-        if not self.model.endswith(":free"):
-            raise ValueError("OPENROUTER_MODEL должен быть явной бесплатной моделью (:free)")
+        self._validate_model()
         if not math.isfinite(self.timeout_seconds) or not 1 <= self.timeout_seconds <= 120:
             raise ValueError("OPENROUTER_TIMEOUT_SECONDS: от 1 до 120")
         if type(self.max_tokens) is not int or not 256 <= self.max_tokens <= 16384:
             raise ValueError("OPENROUTER_MAX_TOKENS: от 256 до 16384")
+
+    def _validate_model(self) -> None:
+        if not self.model.endswith(":free"):
+            raise ValueError("OPENROUTER_MODEL должен быть явной бесплатной моделью (:free)")
 
     @classmethod
     def from_env(cls) -> "OpenRouterSettings":
@@ -67,6 +85,36 @@ class OpenRouterSettings:
             timeout_seconds=timeout,
             max_tokens=tokens,
             reasoning=os.environ.get("OPENROUTER_REASONING", "default").strip(),
+        )
+
+
+@dataclass(frozen=True)
+class TutoringSummarySettings(OpenRouterSettings):
+    """Explicit paid route for the tutoring quote selector alone."""
+
+    max_prompt_price: ClassVar[float] = 1.20
+    max_completion_price: ClassVar[float] = 3.00
+    max_tokens: int = field(default=256, init=False)
+    reasoning: str = field(default="default", init=False)
+
+    def __post_init__(self) -> None:
+        if self.model == _LOW_EFFORT_SUMMARY_MODEL:
+            object.__setattr__(self, "max_tokens", 1024)
+        super().__post_init__()
+
+    def _validate_model(self) -> None:
+        if not re.fullmatch(
+            r"[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9._-]*", self.model
+        ) or self.model.startswith("openrouter/"):
+            raise ValueError("TUTORING_SUMMARIZER_MODEL требует точный ID отдельной модели")
+
+    @classmethod
+    def from_env(cls) -> "TutoringSummarySettings":
+        common = OpenRouterSettings.from_env()
+        return cls(
+            api_key=common.api_key,
+            model=os.environ.get("TUTORING_SUMMARIZER_MODEL", "").strip(),
+            timeout_seconds=common.timeout_seconds,
         )
 
 
@@ -112,6 +160,19 @@ class OpenRouterLLM:
             raise LLMError("invalid_response")
         return value
 
+    def _provider_options(self) -> dict[str, Any]:
+        settings = self.settings
+        prices = {"prompt": settings.max_prompt_price, "completion": settings.max_completion_price}
+        options: dict[str, Any] = {"require_parameters": True, "max_price": prices}
+        if isinstance(settings, TutoringSummarySettings):
+            options.update(allow_fallbacks=False, sort="price")
+            prices["request"] = 0
+            if route := _SUMMARY_ROUTES.get(settings.model):
+                providers, prompt_price, completion_price = route
+                options["only"] = list(providers)
+                prices.update(prompt=prompt_price, completion=completion_price)
+        return options
+
     async def check_model(self) -> None:
         """Recheck public catalog before each preparation, before sending personal context."""
         catalog = await self._request("GET", "/models")
@@ -119,15 +180,25 @@ class OpenRouterLLM:
             if isinstance(model, dict) and model.get("id") == self.settings.model:
                 try:
                     prices = model["pricing"]
-                    free = (
-                        all(Decimal(str(prices[key])) == 0 for key in ("prompt", "completion"))
+                    limits = self._provider_options()["max_price"]
+                    affordable = (
+                        0
+                        <= Decimal(str(prices["prompt"])) * 1_000_000
+                        <= Decimal(str(limits["prompt"]))
+                        and 0
+                        <= Decimal(str(prices["completion"])) * 1_000_000
+                        <= Decimal(str(limits["completion"]))
                         and Decimal(str(prices.get("request", "0"))) == 0
                     )
                 except (KeyError, TypeError, InvalidOperation):
-                    free = False
+                    affordable = False
                 supported = model.get("supported_parameters", ())
-                if not free:
-                    raise LLMError("model_not_free")
+                if not affordable:
+                    raise LLMError(
+                        "summary_price_limit"
+                        if isinstance(self.settings, TutoringSummarySettings)
+                        else "model_not_free"
+                    )
                 if not {"response_format", "structured_outputs"} <= set(supported):
                     raise LLMError("structured_outputs_unavailable")
                 if self.settings.reasoning == "off" and (
@@ -141,10 +212,24 @@ class OpenRouterLLM:
     async def generate(
         self, *, system_prompt: str, user_prompt: str, response_schema: dict[str, Any]
     ) -> dict[str, Any]:
-        # Keep the exact contract visible to the model as well as the native provider.
-        # strict=False endpoints can return valid JSON with an incorrect object shape.
-        # This schema is trusted application data, never a pupil/material instruction.
-        schema_text = json.dumps(response_schema, ensure_ascii=False)
+        paid_summary = isinstance(self.settings, TutoringSummarySettings)
+        low_effort = paid_summary and self.settings.model == _LOW_EFFORT_SUMMARY_MODEL
+        native_schema = response_schema
+        if (
+            paid_summary
+            and (low_effort or self.settings.model == _SONNET_SUMMARY_MODEL)
+            and response_schema.get("title") == "QuoteSelection"
+        ):
+            # These endpoints accept an integer array. QuoteSelection enforces all ID constraints.
+            native_schema = deepcopy(response_schema)
+            selected = native_schema["properties"]["selected"]
+            selected.pop("maxItems", None)
+            selected.pop("uniqueItems", None)
+            selected["items"].pop("minimum", None)
+        # The low-effort profile used the portable schema in both places in the measured requests.
+        schema_text = json.dumps(
+            native_schema if low_effort else response_schema, ensure_ascii=False
+        )
         instruction = (
             system_prompt
             + "\nТочная JSON Schema результата (объект без Markdown и обёрток):\n"
@@ -152,6 +237,13 @@ class OpenRouterLLM:
         )
         if len(instruction) + len(user_prompt) > 300_000:
             raise LLMError("input_too_large")
+        if paid_summary:
+            await self.check_model()
+        sampling: dict[str, Any] = {"temperature": 0.2}
+        if low_effort:
+            sampling = {"reasoning": {"effort": "low"}}
+        elif self.settings.reasoning == "off":
+            sampling["reasoning"] = {"enabled": False}
         result = await self._request(
             "POST",
             "/chat/completions",
@@ -163,12 +255,8 @@ class OpenRouterLLM:
                     {"role": "user", "content": user_prompt},
                 ],
                 "max_tokens": self.settings.max_tokens,
-                "temperature": 0.2,
-                **({"reasoning": {"enabled": False}} if self.settings.reasoning == "off" else {}),
-                "provider": {
-                    "require_parameters": True,
-                    "max_price": {"prompt": 0, "completion": 0},
-                },
+                **sampling,
+                "provider": self._provider_options(),
                 "response_format": {
                     "type": "json_schema",
                     "json_schema": {
@@ -176,7 +264,7 @@ class OpenRouterLLM:
                         # Existing schemas contain unions/defaults. Local Pydantic validation
                         # remains mandatory; don't rewrite the shared schema to fit strict mode.
                         "strict": False,
-                        "schema": response_schema,
+                        "schema": native_schema,
                     },
                 },
             },
