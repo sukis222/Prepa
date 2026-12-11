@@ -17,11 +17,14 @@ from aiogram.types import (
     Message,
 )
 
+from prepa.agents.homework_checker import HomeworkChecker
 from prepa.bot.settings import Settings
 from prepa.llm import ModelRegistry, Role
+from prepa.llm.images import MAX_IMAGE_BYTES
 from prepa.schemas.tutoring import ToolRequest, ToolResult, Upload
 from prepa.tutoring.assessment import AssessmentBuilder
 from prepa.tutoring.catalog import BankDocuments, LessonBuilder, LocalCatalog
+from prepa.tutoring.homework import HomeworkTool
 from prepa.tutoring.orchestrator import Orchestrator
 from prepa.tutoring.repository import PostgresWorkflow
 from prepa.tutoring.state import Notice
@@ -159,6 +162,16 @@ async def summarize_transcript(
     return await summarizer(parsed)
 
 
+async def fetch_upload(bot: Bot, upload: Upload) -> bytes | None:
+    """Download one attachment of an authorized homework job; None when it is too large."""
+    file = await bot.get_file(upload.file_id)
+    if not file.file_path or file.file_size is None or file.file_size > MAX_IMAGE_BYTES:
+        return None
+    buffer = BytesIO()
+    await bot.download_file(file.file_path, destination=buffer)
+    return buffer.getvalue()
+
+
 async def run(settings: Settings) -> None:
     root = await asyncio.to_thread(Path(os.environ.get("KNOWLEDGE_ROOT", ".")).resolve)
     catalog = LocalCatalog(root)
@@ -184,8 +197,14 @@ async def run(settings: Settings) -> None:
         async def summary_job(request: ToolRequest) -> ToolResult:
             return await summarize_transcript(bot, summarizer, request)
 
+        checker_llm = models.get(Role.HOMEWORK_CHECK)
+        homework = HomeworkTool(
+            HomeworkChecker(checker_llm) if checker_llm else None,
+            lambda upload: fetch_upload(bot, upload),
+        )
         tools = build_router(
             LessonBuilder(catalog, documents),
+            checker=homework,
             examiner=AssessmentBuilder(catalog, documents),
             summarizer=summary_job,
         )
