@@ -36,7 +36,7 @@ async with ModelRegistry() as models:
 | Переменная | Смысл |
 |---|---|
 | `ПРЕФИКС_MODEL` | ID модели: `gpt-6.1-terra` для OpenAI, `openai/gpt-6.1-terra` для OpenRouter |
-| `ПРЕФИКС_REASONING` | `minimal`, `low`, `medium`, `high`; пусто — по умолчанию модели |
+| `ПРЕФИКС_REASONING` | `none`, `minimal`, `low`, `medium`, `high`, `xhigh` — какие принимает модель, решает она (gpt-5.4: `none`…`xhigh`); пусто — по умолчанию модели |
 | `ПРЕФИКС_MAX_TOKENS` | лимит ответа |
 | `ПРЕФИКС_INPUT_PRICE`, `ПРЕФИКС_OUTPUT_PRICE` | USD за миллион токенов. Для OpenAI — учёт стоимости в логе; для OpenRouter обязательны — это потолок цены, дороже OpenRouter запрос не отправит |
 | `ПРЕФИКС_OPENROUTER_PROVIDERS` | только для OpenRouter: через запятую провайдеры, которым можно отправлять запрос, например `openai` — чтобы поведение совпадало с замерами |
@@ -62,8 +62,10 @@ async with ModelRegistry() as models:
   OpenAI API недоступен; OpenRouter берёт около 5,5 % при пополнении.
 - **только OpenAI** (`OPENAI_API_KEY`): проверка ДЗ и подсказки — по умолчанию;
   `TUTORING_SUMMARIZER=openai` с `TUTORING_SUMMARIZER_MODEL=gpt-6.1-terra` и
-  `TUTORING_SUMMARIZER_REASONING=low`; разбор текста — `TUTORING_ROUTER_PROVIDER=openai`
-  и дешёвая модель; старый бот — `LLM_PROVIDER=openai`, `LLM_MODEL`.
+  `TUTORING_SUMMARIZER_REASONING=low`; разбор текста — `TUTORING_ROUTER=llm`,
+  `TUTORING_ROUTER_PROVIDER=openai`, `TUTORING_ROUTER_MODEL=gpt-5.4-nano`,
+  `TUTORING_ROUTER_REASONING=none` (11 из 12 фраз верно, промахи уходят в `/help`,
+  около $0.00006 за фразу); старый бот — `LLM_PROVIDER=openai`, `LLM_MODEL`.
 
 Замеры проверки ДЗ и подсказок сделаны на прямом OpenAI, итога занятия — через
 OpenRouter; модель везде одна (`gpt-6.1-terra`). Роли без ключа или без модели

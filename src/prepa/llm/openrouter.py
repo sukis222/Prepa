@@ -19,6 +19,7 @@ from .images import check_images, user_content
 from .usage import report_usage
 
 DEFAULT_MODEL = "dots-studio/dots-3-note-preview:free"
+EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh")
 BASE_URL = "https://openrouter.ai/api/v1"
 # Provider slugs and USD per million input/output tokens used in the tutoring experiments.
 _SONNET_SUMMARY_MODEL = "anthropic/claude-sonnet-4.6"
@@ -126,8 +127,8 @@ class PaidRouteSettings(OpenRouterSettings):
         for price in (self.prompt_price, self.completion_price):
             if not math.isfinite(price) or price <= 0:
                 raise ValueError("Платный маршрут OpenRouter: укажите цены больше нуля")
-        if self.effort not in (None, "minimal", "low", "medium", "high"):
-            raise ValueError("Рассуждения: minimal, low, medium или high")
+        if self.effort not in (None, *EFFORTS):
+            raise ValueError("Рассуждения: " + ", ".join(EFFORTS))
         if self.image_detail not in (None, "low", "high", "auto"):
             raise ValueError("Детализация картинок: low, high или auto")
         if not all(re.fullmatch(r"[a-z0-9][a-z0-9./-]*", p) for p in self.providers):

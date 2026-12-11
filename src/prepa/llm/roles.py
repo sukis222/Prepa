@@ -16,6 +16,7 @@ from .fallback import RateLimitFallbackLLM
 from .ollama import OllamaLLM, OllamaSettings
 from .openai import OpenAILLM, OpenAISettings
 from .openrouter import (
+    EFFORTS,
     OpenRouterLLM,
     OpenRouterSettings,
     PaidRouteSettings,
@@ -197,8 +198,8 @@ class ModelRegistry:
         effort = _get(f"{prefix}_REASONING") or None
         detail = _get(f"{prefix}_IMAGE_DETAIL", "high")
         tokens = _get(f"{prefix}_MAX_TOKENS", str(max_tokens))
-        if effort not in (None, "minimal", "low", "medium", "high"):
-            raise ValueError(f"{prefix}_REASONING: minimal, low, medium или high")
+        if effort not in (None, *EFFORTS):
+            raise ValueError(f"{prefix}_REASONING: " + ", ".join(EFFORTS))
         if detail not in ("low", "high", "auto"):
             raise ValueError(f"{prefix}_IMAGE_DETAIL: low, high или auto")
         if not tokens.isdigit():

@@ -346,3 +346,33 @@ def test_homework_and_hint_still_use_explicit_stubs():
             assert not result.files
 
     asyncio.run(check())
+
+
+def test_free_text_intent_uses_the_model_and_degrades_to_help():
+    class Classifier:
+        def __init__(self, answer):
+            self.answer, self.calls = answer, 0
+
+        async def generate(self, **kwargs):
+            self.calls += 1
+            if isinstance(self.answer, Exception):
+                raise self.answer
+            return self.answer
+
+    async def scenario():
+        from prepa.llm import LLMError
+
+        repo = MemoryRepository()
+        ok = Classifier({"action": "lesson"})
+        service = Orchestrator(repo, frozenset({1}), "bot", "topics", ok)
+        await service.handle(1, "Сделай занятие по импульсу", event_id="1")
+        assert ok.calls == 1
+        assert "тему" in list(repo.read().outbox.values())[-1].text.casefold()
+        await service.handle(1, "/cancel", event_id="2")
+        broken = Orchestrator(repo, frozenset({1}), "bot", "topics", Classifier(LLMError("x")))
+        assert "/help" in await broken.handle(1, "что ты умеешь", event_id="3")
+        assert ok.calls == 1
+        await service.handle(1, "/help", event_id="4")  # commands never reach the model
+        assert ok.calls == 1
+
+    asyncio.run(scenario())

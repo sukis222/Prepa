@@ -9,6 +9,7 @@ from uuid import uuid4
 
 from prepa.agents.contracts import StructuredLLM
 from prepa.agents.orchestrator.router import AgentAction
+from prepa.llm import LLMError
 from prepa.schemas.tutoring import Intent, PastHint, StoredFile, TaskCard, ToolRequest, Upload
 from prepa.tutoring.assessment import last_lesson_topics, overlaps_issued
 from prepa.tutoring.repository import Repository, Unit
@@ -205,8 +206,10 @@ class Orchestrator:
                 try:
                     raw = await self.llm.generate(
                         system_prompt="Определи только намерение. Не выполняй действий. "
-                        "lesson — занятие, assessment — проверочная, summary — итог, "
-                        "hint — подсказка, submit — сдача, help — остальное.",
+                        "lesson — составить занятие или ДЗ; assessment — проверочная или "
+                        "тест; summary — итог занятия по расшифровке; hint — ученик застрял "
+                        "на задаче, не понимает её или просит помочь; submit — сдать "
+                        "решение; help — всё остальное, в том числе просьбы дать ответы.",
                         user_prompt=json.dumps({"text": text[:4000]}, ensure_ascii=False),
                         response_schema=Intent.model_json_schema(),
                     )
@@ -216,7 +219,7 @@ class Orchestrator:
                         else Intent.model_validate(raw)
                     )
                     text = "/" + intent.action
-                except (ValueError, TimeoutError):
+                except (ValueError, TimeoutError, LLMError):
                     return "Не удалось понять запрос. Используйте /help."
         async with self.repository.transaction(teacher_id) as unit:
             state = unit.state

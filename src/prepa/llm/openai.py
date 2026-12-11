@@ -15,7 +15,8 @@ from .images import check_images, user_content
 from .usage import report_usage
 
 BASE_URL = "https://api.openai.com/v1"
-Effort = Literal["minimal", "low", "medium", "high"]
+# Models accept different subsets: gpt-5.4 takes none..xhigh, older ones minimal..high.
+Effort = Literal["none", "minimal", "low", "medium", "high", "xhigh"]
 Detail = Literal["low", "high", "auto"]
 
 
