@@ -10,6 +10,7 @@ import pytest
 from aiogram.types import Chat, Message
 
 from prepa.agents.orchestrator.router import AgentAction
+from prepa.llm import roles
 from prepa.schemas.tutoring import StoredFile, ToolRequest, Upload
 from prepa.tutoring import telegram
 from prepa.tutoring.repository import PostgresWorkflow
@@ -171,10 +172,10 @@ def test_startup_shutdown(monkeypatch, use_router, use_summarizer, dedicated):
             monkeypatch.setenv("TUTORING_SUMMARIZER_MODEL", dedicated)
         llm_factory = MagicMock(
             side_effect=lambda config: (
-                paid if isinstance(config, telegram.TutoringSummarySettings) else llm
+                paid if isinstance(config, roles.TutoringSummarySettings) else llm
             )
         )
-        monkeypatch.setattr(telegram, "OpenRouterLLM", llm_factory)
+        monkeypatch.setattr(roles, "OpenRouterLLM", llm_factory)
         monkeypatch.setenv("TUTORING_ROUTER", "llm" if use_router else "commands")
         monkeypatch.delenv("TUTORING_SUMMARIZER", raising=False)
         if use_summarizer:
@@ -194,7 +195,8 @@ def test_startup_shutdown(monkeypatch, use_router, use_summarizer, dedicated):
         dispatcher.start_polling.side_effect = submit_summary
         await telegram.run(SimpleNamespace(database_url="unused", token="token", teacher_ids=None))
         dispatcher.start_polling.assert_awaited_once()
-        assert create_router.call_args.args[0].llm is (llm if use_router else None)
+        router_llm = create_router.call_args.args[0].llm
+        assert (router_llm and router_llm.inner) is (llm if use_router else None)
         assert llm.generate.await_count == int(use_summarizer and not dedicated)
         assert paid.generate.await_count == int(
             use_summarizer and dedicated == "benchmark/confirmed-model"
