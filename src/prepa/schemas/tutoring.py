@@ -21,6 +21,13 @@ class TaskCard(Contract):
     solution: str = ""
 
 
+class PastHint(Contract):
+    """A hint already given to the pupil for the same assignment."""
+
+    task_id: Annotated[str, Field(min_length=1, max_length=100)]
+    text: Annotated[str, Field(max_length=4000)]
+
+
 class ToolRequest(Contract):
     request_id: str
     topic: str = ""
@@ -34,6 +41,8 @@ class ToolRequest(Contract):
     tasks: tuple[TaskCard, ...] = ()
     work: Annotated[str, Field(max_length=100000)] = ""
     uploads: Annotated[tuple[Upload, ...], Field(max_length=10)] = ()
+    # Hint requests only: earlier hints of this pupil for the same assignment, oldest first.
+    previous_hints: Annotated[tuple[PastHint, ...], Field(max_length=100)] = ()
 
 
 class StoredFile(Contract):
@@ -53,6 +62,8 @@ class ToolResult(Contract):
     homework_tasks: tuple[TaskCard, ...] = ()
     summary: str = ""
     compact: Annotated[str, Field(max_length=6000)] = ""
+    # Tasks the result is about; a hint names the one task it helped with.
+    task_ids: tuple[str, ...] = ()
 
 
 class Intent(Contract):

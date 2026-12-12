@@ -19,6 +19,7 @@ from .images import check_images, user_content
 from .usage import report_usage
 
 DEFAULT_MODEL = "dots-studio/dots-3-note-preview:free"
+EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh")
 BASE_URL = "https://openrouter.ai/api/v1"
 # Provider slugs and USD per million input/output tokens used in the tutoring experiments.
 _SONNET_SUMMARY_MODEL = "anthropic/claude-sonnet-4.6"
@@ -107,6 +108,37 @@ class TutoringSummarySettings(OpenRouterSettings):
         )
 
 
+@dataclass(frozen=True)
+class PaidRouteSettings(OpenRouterSettings):
+    """A paid model for one role, capped by price; OpenRouter enforces provider.max_price.
+
+    Prices are USD per million input/output tokens. ``providers`` pins the upstream
+    (for example ``("openai",)``) so behaviour matches measurements on that provider.
+    """
+
+    prompt_price: float = 0
+    completion_price: float = 0
+    providers: tuple[str, ...] = ()
+    effort: str | None = None
+    image_detail: str | None = None
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        for price in (self.prompt_price, self.completion_price):
+            if not math.isfinite(price) or price <= 0:
+                raise ValueError("Платный маршрут OpenRouter: укажите цены больше нуля")
+        if self.effort not in (None, *EFFORTS):
+            raise ValueError("Рассуждения: " + ", ".join(EFFORTS))
+        if self.image_detail not in (None, "low", "high", "auto"):
+            raise ValueError("Детализация картинок: low, high или auto")
+        if not all(re.fullmatch(r"[a-z0-9][a-z0-9./-]*", p) for p in self.providers):
+            raise ValueError("Провайдеры OpenRouter: slug через запятую, например openai")
+
+    def _validate_model(self) -> None:
+        if not re.fullmatch(r"[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9._:-]*", self.model):
+            raise ValueError("Модель OpenRouter: точный ID вида openai/gpt-6.1-terra")
+
+
 class OpenRouterLLM:
     def __init__(
         self, settings: OpenRouterSettings, *, http: httpx.AsyncClient | None = None
@@ -153,7 +185,14 @@ class OpenRouterLLM:
         settings = self.settings
         prices = {"prompt": settings.max_prompt_price, "completion": settings.max_completion_price}
         options: dict[str, Any] = {"require_parameters": True, "max_price": prices}
-        if isinstance(settings, TutoringSummarySettings):
+        if isinstance(settings, PaidRouteSettings):
+            prices.update(
+                prompt=settings.prompt_price, completion=settings.completion_price, request=0
+            )
+            options["sort"] = "price"
+            if settings.providers:
+                options.update(only=list(settings.providers), allow_fallbacks=False)
+        elif isinstance(settings, TutoringSummarySettings):
             options.update(allow_fallbacks=False, sort="price")
             prices["request"] = 0
             if route := _SUMMARY_ROUTES.get(settings.model):
@@ -186,6 +225,8 @@ class OpenRouterLLM:
                     raise LLMError(
                         "summary_price_limit"
                         if isinstance(self.settings, TutoringSummarySettings)
+                        else "price_limit"
+                        if isinstance(self.settings, PaidRouteSettings)
                         else "model_not_free"
                     )
                 if not {"response_format", "structured_outputs"} <= set(supported):
@@ -235,7 +276,11 @@ class OpenRouterLLM:
         if paid_summary:
             await self.check_model()
         sampling: dict[str, Any] = {"temperature": 0.2}
-        if low_effort:
+        routed = self.settings if isinstance(self.settings, PaidRouteSettings) else None
+        if routed:
+            # Reasoning models take no temperature; the effort is the only sampling knob.
+            sampling = {"reasoning": {"effort": routed.effort}} if routed.effort else {}
+        elif low_effort:
             sampling = {"reasoning": {"effort": "low"}}
         elif self.settings.reasoning == "off":
             sampling["reasoning"] = {"enabled": False}
@@ -247,7 +292,12 @@ class OpenRouterLLM:
                 "model": self.settings.model,
                 "messages": [
                     {"role": "system", "content": instruction},
-                    {"role": "user", "content": user_content(user_prompt, images)},
+                    {
+                        "role": "user",
+                        "content": user_content(
+                            user_prompt, images, routed.image_detail if routed else None
+                        ),
+                    },
                 ],
                 "max_tokens": self.settings.max_tokens,
                 **sampling,

@@ -29,17 +29,17 @@ def encoded(image: ImageInput) -> str:
     return base64.b64encode(image.data).decode("ascii")
 
 
-def user_content(text: str, images: Sequence[ImageInput]) -> str | list[dict[str, Any]]:
+def user_content(
+    text: str, images: Sequence[ImageInput], detail: str | None = None
+) -> str | list[dict[str, Any]]:
     """Plain string without images keeps the existing wire format unchanged."""
 
     if not images:
         return text
     parts: list[dict[str, Any]] = [{"type": "text", "text": text}]
-    parts.extend(
-        {
-            "type": "image_url",
-            "image_url": {"url": f"data:{image.media_type};base64,{encoded(image)}"},
-        }
-        for image in images
-    )
+    for image in images:
+        url: dict[str, Any] = {"url": f"data:{image.media_type};base64,{encoded(image)}"}
+        if detail:
+            url["detail"] = detail
+        parts.append({"type": "image_url", "image_url": url})
     return parts

@@ -21,16 +21,31 @@ async with ModelRegistry() as models:
 
 ## Роли
 
-| Роль | Где используется | Настройка |
-|---|---|---|
-| `preparation` | Старый бот: разбор запроса, отбор задач источника, итог урока | `LLM_PROVIDER` (`openrouter`, `ollama`, `auto`), `OPENROUTER_*`, `OLLAMA_*` |
-| `tutoring_router` | Новый бот: разбор намерения при `TUTORING_ROUTER=llm` | `OPENROUTER_*` |
-| `tutoring_summary` | Новый бот: выбор цитат для итога занятия | `TUTORING_SUMMARIZER=openrouter`; `TUTORING_SUMMARIZER_MODEL` — платная модель с собственным маршрутом, пусто — общая бесплатная |
-| `homework_check` | Проверка решения по фотографии | `HOMEWORK_CHECK_MODEL` (пусто — выключено), `HOMEWORK_CHECK_PROVIDER` (`openai`, `ollama`), `OPENAI_API_KEY`, `HOMEWORK_CHECK_*` |
+| Роль | Где используется | Выбор провайдера | Модель |
+|---|---|---|---|
+| `preparation` | Старый бот: разбор запроса, отбор задач, теория, задания, проверка, итог урока | `LLM_PROVIDER`: `openrouter` (по умолчанию), `ollama`, `auto`, `openai` | `OPENROUTER_MODEL` / `OLLAMA_MODEL`; для `openai` — `LLM_MODEL` |
+| `tutoring_router` | Новый бот: разбор свободного текста при `TUTORING_ROUTER=llm` | `TUTORING_ROUTER_PROVIDER`: `openrouter` (по умолчанию), `openai`, `ollama` | пусто — общая бесплатная `OPENROUTER_MODEL`; иначе `TUTORING_ROUTER_MODEL` |
+| `tutoring_summary` | Новый бот: выбор цитат для итога занятия | `TUTORING_SUMMARIZER`: `local` (без модели), `openrouter`, `openai`, `ollama` | `TUTORING_SUMMARIZER_MODEL` |
+| `homework_check` | Проверка ДЗ по фото | `HOMEWORK_CHECK_PROVIDER`: `openai` (по умолчанию), `openrouter`, `ollama` | `HOMEWORK_CHECK_MODEL`, пусто — выключено |
+| `hint` | Наводка ученику по задаче ДЗ (`/hint`) | `HINT_PROVIDER`: `openai` (по умолчанию), `openrouter`, `ollama` | `HINT_MODEL`, пусто — общая наводка |
 
-Переменные первых трёх ролей сохранили прежний смысл: перенос в реестр не меняет запросы
-к провайдерам. Роли с одинаковыми настройками используют один HTTP-клиент; реестр
-закрывает все клиенты при выходе.
+Значения по умолчанию сохраняют прежнее поведение. Роли, которые настраиваются через
+`ПРЕФИКС_*` (`LLM`, `TUTORING_ROUTER`, `TUTORING_SUMMARIZER`, `HOMEWORK_CHECK`, `HINT`),
+понимают одни и те же переменные:
+
+| Переменная | Смысл |
+|---|---|
+| `ПРЕФИКС_MODEL` | ID модели: `gpt-6.1-terra` для OpenAI, `openai/gpt-6.1-terra` для OpenRouter |
+| `ПРЕФИКС_REASONING` | `none`, `minimal`, `low`, `medium`, `high`, `xhigh` — какие принимает модель, решает она (gpt-5.4: `none`…`xhigh`); пусто — по умолчанию модели |
+| `ПРЕФИКС_MAX_TOKENS` | лимит ответа |
+| `ПРЕФИКС_INPUT_PRICE`, `ПРЕФИКС_OUTPUT_PRICE` | USD за миллион токенов. Для OpenAI — учёт стоимости в логе; для OpenRouter обязательны — это потолок цены, дороже OpenRouter запрос не отправит |
+| `ПРЕФИКС_OPENROUTER_PROVIDERS` | только для OpenRouter: через запятую провайдеры, которым можно отправлять запрос, например `openai` — чтобы поведение совпадало с замерами |
+| `ПРЕФИКС_IMAGE_DETAIL` | детализация картинок: `low`, `high` (по умолчанию), `auto` |
+
+Платная модель итога занятия через OpenRouter (`TUTORING_SUMMARIZER=openrouter` с
+`TUTORING_SUMMARIZER_MODEL`) сохраняет собственный замеренный маршрут из
+[tutoring-quote-models.md](tutoring-quote-models.md). Роли с одинаковыми настройками
+используют один HTTP-клиент; реестр закрывает все клиенты при выходе.
 
 Новая задача для модели — новая роль: значение в `Role` и метод сборки в
 `src/prepa/llm/roles.py`, строка в таблице выше и переменные в `.env.example`.
@@ -38,13 +53,24 @@ async with ModelRegistry() as models:
 ## Ключи и общий запуск
 
 Ключи хранятся только в `.env`, который не попадает в Git. Для разработки каждый
-использует свой ключ. Для общего запуска на сервере нужен один ключ проекта:
+использует свой ключ. Для общего запуска достаточно одного ключа проекта —
+любого из двух:
 
-- `OPENROUTER_API_KEY` — все роли через OpenRouter, включая платную модель итога занятия;
-- `OPENAI_API_KEY` — проверка ДЗ при `HOMEWORK_CHECK_PROVIDER=openai`.
+- **только OpenRouter** (`OPENROUTER_API_KEY`): `HOMEWORK_CHECK_PROVIDER=openrouter`,
+  `HINT_PROVIDER=openrouter`, модели `openai/gpt-6.1-terra` с ценами `1` и `5`;
+  итог занятия и разбор текста — как раньше. Работает из стран, где прямой
+  OpenAI API недоступен; OpenRouter берёт около 5,5 % при пополнении.
+- **только OpenAI** (`OPENAI_API_KEY`): проверка ДЗ и подсказки — по умолчанию;
+  `TUTORING_SUMMARIZER=openai` с `TUTORING_SUMMARIZER_MODEL=gpt-6.1-terra` и
+  `TUTORING_SUMMARIZER_REASONING=low`; разбор текста — `TUTORING_ROUTER=llm`,
+  `TUTORING_ROUTER_PROVIDER=openai`, `TUTORING_ROUTER_MODEL=gpt-5.4-nano`,
+  `TUTORING_ROUTER_REASONING=none` (11 из 12 фраз верно, промахи уходят в `/help`,
+  около $0.00006 за фразу); старый бот — `LLM_PROVIDER=openai`, `LLM_MODEL`.
 
-Роли без ключа или без модели выключены, остальная часть бота работает. Лимит расходов
-стоит задать у самого ключа в кабинете провайдера.
+Замеры проверки ДЗ и подсказок сделаны на прямом OpenAI, итога занятия — через
+OpenRouter; модель везде одна (`gpt-6.1-terra`). Роли без ключа или без модели
+выключены, остальная часть бота работает. Лимит расходов стоит задать у самого
+ключа в кабинете провайдера.
 
 ## Учёт вызовов
 
@@ -57,8 +83,8 @@ output_tokens=412 cost_usd=0.006980 latency_s=4.12
 ```
 
 Стоимость OpenRouter берётся из ответа провайдера. У прямого OpenAI её считает код по
-ценам `HOMEWORK_CHECK_INPUT_PRICE` и `HOMEWORK_CHECK_OUTPUT_PRICE` (USD за миллион
-токенов); без цен стоимость записывается как `unknown`. Локальная Ollama стоит $0.
+ценам `ПРЕФИКС_INPUT_PRICE` и `ПРЕФИКС_OUTPUT_PRICE` (USD за миллион токенов); без цен
+стоимость записывается как `unknown`. Локальная Ollama стоит $0.
 Суммы по ролям за время работы процесса доступны в `ModelRegistry.usage`.
 
 ## Картинки
