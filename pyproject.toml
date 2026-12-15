@@ -28,7 +28,11 @@ where = ["src"]
 "prepa.agents.reviewer" = ["prompt.md"]
 "prepa.agents.homework_checker" = ["prompt.md"]
 "prepa.agents.hint_coach" = ["prompt.md"]
+"prepa.agents.orchestrator" = ["teacher-intent.md", "student-intent.md"]
 "prepa.task_bank.fipi" = ["*.pem"]
+
+[tool.setuptools.exclude-package-data]
+"prepa.agents.orchestrator" = ["prompt.md"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

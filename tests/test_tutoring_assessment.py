@@ -34,9 +34,10 @@ def assessment(tmp_path, monkeypatch):
             "\\begin{document}\n"
             + "\n".join(
                 f"\\BankTask{{{key}}}{{{problem}}}{{SECRET-{key}}}" for key, problem in cards
-            )
+            ),
+            encoding="utf-8",
         )
-    (tmp_path / "knowledge/README.md").write_text("\n".join(index))
+    (tmp_path / "knowledge/README.md").write_text("\n".join(index), encoding="utf-8")
     documents = BankDocuments(tmp_path)
     compile_pdf = AsyncMock(
         side_effect=lambda source, job, version, name: Attachment(f"{name}-v1.pdf", b"%PDF-fake")

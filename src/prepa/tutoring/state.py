@@ -44,6 +44,7 @@ class Job(Record):
     error: str = ""
     approved: bool = False
     published_to: str = ""
+    delivered_to_student: bool = False
     decision: str = ""
     teacher_verdict: str = ""
     context_revision: int = 0
@@ -57,6 +58,7 @@ class Notice(Record):
     files: tuple[StoredFile, ...] = ()
     uploads: tuple[Upload, ...] = ()
     buttons: tuple[tuple[str, str], ...] = ()
+    delivery_job_id: str = ""
     attempts: int = 0
     next_attempt: float = 0
 

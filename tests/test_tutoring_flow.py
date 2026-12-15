@@ -9,12 +9,14 @@ import pytest
 from test_tutoring import MemoryRepository, local_bank
 
 from prepa.documents.delivery import Attachment
+from prepa.schemas.tutoring import Upload
 from prepa.tutoring.assessment import AssessmentBuilder
-from prepa.tutoring.catalog import BankDocuments, LessonBuilder
+from prepa.tutoring.catalog import BankDocuments, LessonBuilder, LocalCatalog
 from prepa.tutoring.orchestrator import Orchestrator
 from prepa.tutoring.state import Pupil, Workspace
 from prepa.tutoring.summary import TutorSummarizer
 from prepa.tutoring.tools import build_router
+from prepa.tutoring.topics import TopicMenu
 from prepa.tutoring.worker import Worker
 
 
@@ -45,8 +47,8 @@ def classroom(tmp_path, monkeypatch):
     service = Orchestrator(repo, frozenset({1}), "test_bot", "topics")
     events = count()
 
-    async def say(text, user=1):
-        await service.handle(user, text, event_id=str(next(events)))
+    async def say(text, user=1, **kwargs):
+        await service.handle(user, text, event_id=str(next(events)), **kwargs)
 
     async def draft(command, transcript=None):
         await say(command)
@@ -58,6 +60,103 @@ def classroom(tmp_path, monkeypatch):
         return job
 
     return repo, say, draft
+
+
+def test_topic_buttons_fill_existing_lesson_dialog(classroom, tmp_path):
+    repo, _, _ = classroom
+    catalog = LocalCatalog(tmp_path)
+    service = Orchestrator(repo, frozenset({1}), "test_bot", TopicMenu.from_catalog(catalog))
+
+    async def scenario():
+        events = count()
+
+        async def say(text):
+            await service.handle(1, text, event_id=f"topics:{next(events)}")
+            return list(repo.read().outbox.values())[-1]
+
+        start = await say("/lesson")
+        overview = await say(dict(start.buttons)["Темы"])
+        assert "Гидравлика" not in overview.text
+        section = await say(dict(overview.buttons)["Раздел 1"])
+        topic = await say(dict(section.buttons)["Гидравлика"])
+        counts = await say(dict(topic.buttons)["Выбрать эту тему"])
+        assert "Гидравлика" in counts.text
+        preview = await say("2 1")
+        assert "Гидравлика" in preview.text
+        assert not repo.read().jobs
+        await say(dict(preview.buttons)["Подтвердить"])
+        (job,) = repo.read().jobs.values()
+        assert job.request.topic == "1.1"
+        assert len(catalog.candidates(job.request.topic)) >= 3
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("from_button", [False, True])
+def test_transcript_file_waits_for_explicit_pupil_choice(classroom, from_button):
+    repo, say, _ = classroom
+
+    async def scenario():
+        if from_button:
+            await say("/help")
+            menu = dict(list(repo.read().outbox.values())[-1].buttons)
+            await say(menu["Отправить расшифровку"])
+            assert repo.read().sessions["1"].step == "summary_upload"
+            await say("", uploads=(Upload(kind="document", file_id="wrong", name="lesson.pdf"),))
+            assert repo.read().sessions["1"].step == "summary_upload"
+
+        await say("", uploads=(Upload(kind="document", file_id="first", name="class.srt"),))
+        picker = dict(list(repo.read().outbox.values())[-1].buttons)
+        assert {"anna", "boris", "Отмена"} == set(picker)
+        assert not repo.read().jobs
+        await say(picker["boris"], user=10)
+        assert not repo.read().jobs
+        await say(picker["Отмена"])
+        await say(
+            "Файл занятия",
+            uploads=(Upload(kind="document", file_id="second", name="recording.VTT"),),
+        )
+        current_picker = dict(list(repo.read().outbox.values())[-1].buttons)
+        await say(picker["anna"])
+        assert not repo.read().jobs
+        assert repo.read().sessions["1"].step == "summary_pick"
+        await say(current_picker["boris"])
+        await say(current_picker["boris"])
+        (job,) = repo.read().jobs.values()
+        assert job.student_id == "boris"
+        assert job.request.work == ""
+        assert job.request.uploads[0].file_id == "second"
+        assert "1" not in repo.read().sessions
+        assert all(not pupil.journal for pupil in repo.read().students.values())
+
+    asyncio.run(scenario())
+
+
+def test_role_labelled_transcript_skips_router_and_enriches_only_chosen_pupil(classroom):
+    repo, say, draft = classroom
+
+    async def scenario():
+        llm = AsyncMock()
+        service = Orchestrator(repo, frozenset({1}), "test_bot", "topics", llm)
+        await service.handle(
+            1,
+            "Учитель: Разобрали законы Ньютона.\nУченик: Я путаю силу тяжести и вес.",
+            event_id="transcript-without-pupil",
+        )
+        llm.generate.assert_not_awaited()
+        picker = dict(list(repo.read().outbox.values())[-1].buttons)
+        assert not repo.read().jobs
+        note = await draft(picker["boris"])
+        assert "Пройдено: законы Ньютона" in note.result.compact
+        assert "Трудности:" in note.result.compact
+        assert not repo.read().students["boris"].journal
+        await say("/confirm_summary " + note.id)
+        saved = repo.read().students
+        assert len(saved["boris"].journal) == 1
+        assert saved["boris"].compact == note.result.compact
+        assert saved["anna"].journal == [] and saved["anna"].compact == ""
+
+    asyncio.run(scenario())
 
 
 def test_confirmed_summary_drives_only_its_pupils_assessment(classroom):
@@ -132,7 +231,9 @@ def test_pending_assessment_cannot_reissue_cards_even_with_new_ids(classroom, tm
             unit.state.students["anna"].compact = "Пройдено: 1.1"
         first = await draft("/assessment anna 3")
         bank = tmp_path / "output/topics/task-1-1.tex"
-        bank.write_text(bank.read_text().replace("{id-", "{alias-"))
+        bank.write_text(
+            bank.read_text(encoding="utf-8").replace("{id-", "{alias-"), encoding="utf-8"
+        )
         pending = await draft("/assessment anna 3")
         assert len(first.result.lesson_ids) == len(pending.result.lesson_ids) == 3
         assert set(first.result.lesson_ids).isdisjoint(pending.result.lesson_ids)
@@ -151,7 +252,9 @@ def test_pending_assessment_cannot_reissue_cards_even_with_new_ids(classroom, tm
         depleted = await draft("/assessment anna")
         assert not depleted.result.files
         assert "0" in depleted.result.text
-        assert not list(repo.read().outbox.values())[-1].buttons
+        buttons = list(repo.read().outbox.values())[-1].buttons
+        assert ("Меню", "/help") in buttons
+        assert not any(command.startswith(("/send", "/choose")) for _, command in buttons)
 
     asyncio.run(scenario())
 
@@ -199,7 +302,8 @@ def test_default_fifteen_mixes_last_confirmed_lesson_with_older_work(classroom, 
             + "\n".join(
                 rf"\BankTask{{{prefix}-{i}}}{{Условие {prefix} {i}}}{{Ответ {i}}}"
                 for i in range(16)
-            )
+            ),
+            encoding="utf-8",
         )
 
     async def confirm(code):

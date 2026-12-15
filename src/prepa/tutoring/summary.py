@@ -5,6 +5,7 @@ import json
 import re
 from dataclasses import dataclass
 from html import unescape
+from pathlib import Path
 from typing import Annotated, Self
 
 from pydantic import Field, model_validator
@@ -14,7 +15,7 @@ from prepa.bot.lesson_summary import transcript_turns
 from prepa.llm import LLMError
 from prepa.schemas.content import Contract
 from prepa.schemas.lesson_summary import TranscriptTurn
-from prepa.schemas.tutoring import ToolRequest, ToolResult
+from prepa.schemas.tutoring import ToolRequest, ToolResult, Upload
 
 SELECTION_PROMPT = (
     "Ты помогаешь преподавателю физики подвести итог работы ученика. Во входе "
@@ -75,6 +76,23 @@ _COVERED = re.compile(
     r"((?:[^.!?;:\n]|(?<=\d)\.(?=\d)){2,100})(?=[!;]|\.(?!\d)|$)",
     re.I,
 )
+
+
+def is_transcript_attachment(uploads: tuple[Upload, ...]) -> bool:
+    return (
+        len(uploads) == 1
+        and uploads[0].kind == "document"
+        and Path(uploads[0].name).suffix.casefold() in {".txt", ".srt", ".vtt"}
+    )
+
+
+def has_transcript_roles(text: str) -> bool:
+    roles = {
+        role[1].casefold().startswith(("учен", "student"))
+        for line in text.splitlines()
+        if (role := _ROLE.match(line))
+    }
+    return len(roles) == 2
 
 
 def _subtitle_text(text: str) -> str:

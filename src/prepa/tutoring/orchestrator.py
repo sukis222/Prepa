@@ -8,26 +8,74 @@ from datetime import UTC, datetime
 from uuid import uuid4
 
 from prepa.agents.contracts import StructuredLLM
+from prepa.agents.orchestrator.intent import classify_intent
 from prepa.agents.orchestrator.router import AgentAction
 from prepa.llm import LLMError
-from prepa.schemas.tutoring import Intent, PastHint, StoredFile, TaskCard, ToolRequest, Upload
+from prepa.schemas.tutoring import (
+    PastHint,
+    StoredFile,
+    TaskCard,
+    ToolRequest,
+    Upload,
+)
 from prepa.tutoring.assessment import last_lesson_topics, overlaps_issued
 from prepa.tutoring.repository import Repository, Unit
 from prepa.tutoring.state import Job, Notice, Pupil, Session, Workspace
+from prepa.tutoring.summary import has_transcript_roles, is_transcript_attachment
+from prepa.tutoring.topics import TopicMenu
 
-TEACHER_HELP = (
-    "Преподаватель: /student — добавить ученика; /students — список; "
-    "/lesson — занятие и ДЗ без контекста; /topics — темы; "
-    "/assessment ID — проверочная; /summary ID — итог занятия; "
-    "/context ID — два файла контекста; /history — запросы. "
-    "/send ЗАНЯТИЕ УЧЕНИК — выдать материалы; /result ID — повторить выдачу."
+TEACHER_HELP = "Меню преподавателя. Выберите, что хотите сделать."
+STUDENT_HELP = "Меню ученика. Здесь можно открыть материалы, сдать работу или попросить подсказку."
+STUDENT_UNSUPPORTED = (
+    "Не получилось понять, чем помочь. Если нужна подсказка, напиши номер задачи "
+    "и расскажи, где застрял. Сдать работу или выбрать другое действие можно кнопками ниже."
 )
-STUDENT_HELP = (
-    "Здравствуйте! Я помощник для занятий с репетитором. Здесь можно получать материалы, "
-    "сдавать ДЗ и проверочные, просить наводящие подсказки. "
-    "/assignments — материалы; /submit ID — сдать работу; /hint ID — подсказка. "
-    "Проверку работы подтверждает преподаватель."
+TEACHER_MENU = (
+    ("Составить занятие", "/lesson"),
+    ("Проверочная", "/assessment"),
+    ("Итог занятия", "/summary"),
+    ("Отправить расшифровку", "/transcript"),
+    ("Мои ученики", "/students"),
+    ("Добавить ученика", "/student"),
+    ("Контекст ученика", "/context"),
+    ("История запросов", "/history"),
+    ("Темы", "/topics"),
 )
+STUDENT_MENU = (
+    ("Мои материалы", "/assignments"),
+    ("Сдать работу", "/submit"),
+    ("Попросить подсказку", "/hint"),
+)
+JOB_STATUS = {
+    "queued": "в очереди",
+    "running": "в работе",
+    "ready": "готово",
+    "failed": "не удалось завершить",
+}
+JOB_LABELS: dict[str, str] = {
+    AgentAction.BUILD_LESSON: "Занятие",
+    AgentAction.BUILD_ASSESSMENT: "Проверочная",
+    AgentAction.CHECK_HOMEWORK: "Проверка работы",
+    AgentAction.GIVE_HINT: "Подсказка",
+    AgentAction.SUMMARIZE_LESSON: "Итог занятия",
+}
+
+
+def job_label(state: Workspace, job: Job) -> str:
+    label = JOB_LABELS.get(job.action, "Запрос")
+    pupil = state.students.get(job.student_id)
+    if job.request.topic:
+        label += f" «{job.request.topic}»"
+    if pupil:
+        label += f" ({pupil.name})"
+    return label
+
+
+def assignment_buttons(job: Job) -> tuple[tuple[str, str], ...]:
+    return (
+        ("Сдать работу", f"/submit {job.id}"),
+        ("Попросить подсказку", f"/hint {job.id}"),
+    )
 
 
 def new_id() -> str:
@@ -42,9 +90,20 @@ def notice(
     files: tuple[StoredFile, ...] = (),
     uploads: tuple[Upload, ...] = (),
     buttons: tuple[tuple[str, str], ...] = (),
+    delivery_job_id: str = "",
 ) -> None:
+    navigation = ("Отмена", "/cancel") if str(user_id) in state.sessions else ("Меню", "/help")
+    shows_menu = navigation[1] == "/help" and buttons in (TEACHER_MENU, STUDENT_MENU)
+    if not shows_menu and not any(command == navigation[1] for _, command in buttons):
+        buttons += (navigation,)
     item = Notice(
-        id=new_id(), recipient=user_id, text=text, files=files, uploads=uploads, buttons=buttons
+        id=new_id(),
+        recipient=user_id,
+        text=text,
+        files=files,
+        uploads=uploads,
+        buttons=buttons,
+        delivery_job_id=delivery_job_id,
     )
     state.outbox[item.id] = item
 
@@ -123,11 +182,11 @@ def context_files(pupil: Pupil) -> tuple[StoredFile, ...]:
         )
         for name, text in (
             (
-                f"{pupil.id}-journal.md",
+                "Журнал занятий.md",
                 "\n\n".join(pupil.journal) or "Подтверждённых занятий пока нет.",
             ),
             (
-                f"{pupil.id}-context.md",
+                "Краткий контекст.md",
                 pupil.compact or "Подтверждённого краткого контекста пока нет.",
             ),
         )
@@ -140,7 +199,7 @@ class Orchestrator:
         repository: Repository,
         teacher_ids: frozenset[int] | None,
         bot_username: str,
-        topics: str,
+        topics: TopicMenu | str,
         llm: StructuredLLM | None = None,
         hint_limit: int = 10,
     ):
@@ -185,7 +244,7 @@ class Orchestrator:
                 notice(
                     unit.state,
                     teacher_id,
-                    f"Привязка {pupil.name}: @{username or 'без_username'}, ID {user_id}. "
+                    f"Привязка {pupil.name}: @{username or 'без_username'}. "
                     f"Ожидался @{pupil.username}. Подтвердите личность ученика.",
                     buttons=(
                         ("Подтвердить ученика", f"/bind {student_id} {user_id}"),
@@ -198,44 +257,40 @@ class Orchestrator:
         teacher_id, student_id = binding if binding else (user_id, "")
         if not student_id and not self.teacher_allowed(user_id):
             return "Для входа ученика откройте приглашение преподавателя."
+        student_unsupported = False
         # Free-text intent recognition is optional. The model cannot execute a tool or set identity.
         if self.llm and text and not text.startswith("/") and not uploads:
             async with self.repository.transaction(teacher_id) as unit:
                 idle = str(user_id) not in unit.state.sessions
-            if idle:
+            if idle and (student_id or not has_transcript_roles(text)):
                 try:
-                    raw = await self.llm.generate(
-                        system_prompt="Определи только намерение. Не выполняй действий. "
-                        "lesson — составить занятие или ДЗ; assessment — проверочная или "
-                        "тест; summary — итог занятия по расшифровке; hint — ученик застрял "
-                        "на задаче, не понимает её или просит помочь; submit — сдать "
-                        "решение; help — всё остальное, в том числе просьбы дать ответы.",
-                        user_prompt=json.dumps({"text": text[:4000]}, ensure_ascii=False),
-                        response_schema=Intent.model_json_schema(),
+                    intent = await classify_intent(
+                        self.llm, "student" if student_id else "teacher", text
                     )
-                    intent = (
-                        Intent.model_validate_json(raw)
-                        if isinstance(raw, str)
-                        else Intent.model_validate(raw)
-                    )
-                    text = "/" + intent.action
+                    if intent.action == "unsupported":
+                        student_unsupported = True
+                    else:
+                        text = "/" + intent.action
                 except (ValueError, TimeoutError, LLMError):
-                    return "Не удалось понять запрос. Используйте /help."
+                    # Preserve the event and give the actor buttons even if the model fails.
+                    text = "/help"
         async with self.repository.transaction(teacher_id) as unit:
             state = unit.state
             if event_id in state.processed:
                 return None
             snapshot = Workspace.model_validate(state.model_dump())
             try:
-                await self._respond(unit, teacher_id, user_id, student_id, text, uploads)
+                if student_unsupported:
+                    notice(state, user_id, STUDENT_UNSUPPORTED, buttons=STUDENT_MENU)
+                else:
+                    await self._respond(unit, teacher_id, user_id, student_id, text, uploads)
             except (ValueError, KeyError):
                 state.students, state.sessions = snapshot.students, snapshot.sessions
                 state.jobs, state.outbox = snapshot.jobs, snapshot.outbox
                 notice(
                     state,
                     user_id,
-                    "Действие недоступно или ввод некорректен. "
-                    "/cancel — отменить текущий ввод; /help — команды.",
+                    "Действие недоступно или ввод некорректен. Выберите, как продолжить.",
                 )
             state.processed.append(event_id)
             state.processed = state.processed[-2000:]
@@ -265,23 +320,21 @@ class Orchestrator:
                 state,
                 user,
                 TEACHER_HELP if teacher_role else STUDENT_HELP,
-                buttons=(
-                    ("Добавить ученика", "/student"),
-                    ("Составить занятие", "/lesson"),
-                    ("Ученики", "/students"),
-                    ("История", "/history"),
-                    ("Проверочная", "/assessment"),
-                    ("Итог занятия", "/summary"),
-                    ("Контекст ученика", "/context"),
-                )
-                if teacher_role
-                else (("Мои материалы", "/assignments"),),
+                buttons=TEACHER_MENU if teacher_role else STUDENT_MENU,
             )
+            return
+        if command == "/skip_username" and session and session.step == "student_username":
+            await self._input(unit, teacher, user, session, "-", ())
             return
         if session and (not command.startswith("/") or command in ("/confirm", "/done")):
             await self._input(unit, teacher, user, session, text, uploads)
             return
         if teacher_role:
+            if session is None and (
+                is_transcript_attachment(uploads) or (not uploads and has_transcript_roles(text))
+            ):
+                self._stage_transcript(state, teacher, text, uploads)
+                return
             await self._teacher(unit, teacher, command, args)
         else:
             self._student(state, user, pupil_id, command, args)
@@ -291,12 +344,40 @@ class Orchestrator:
         if command in ("/student", "/add_student"):
             state.sessions[str(teacher)] = Session(step="student_name")
             notice(state, teacher, "Как зовут ученика?")
+        elif command == "/transcript" and not args:
+            if str(teacher) in state.sessions:
+                raise ValueError("dialog already active")
+            state.sessions[str(teacher)] = Session(step="summary_upload")
+            notice(
+                state,
+                teacher,
+                "Пришлите расшифровку текстом или одним файлом TXT, SRT или VTT. "
+                "Затем выберите ученика.",
+            )
+        elif command == "/transcript_for" and len(args) == 2:
+            session = state.sessions.get(str(teacher))
+            if (
+                session is None
+                or session.step != "summary_pick"
+                or session.values["token"] != args[0]
+            ):
+                raise ValueError("stale transcript selection")
+            pupil = state.students[args[1]]
+            upload = session.values.get("upload")
+            self._queue_summary(
+                state,
+                teacher,
+                pupil,
+                session.values["work"],
+                (Upload.model_validate_json(upload),) if upload else (),
+            )
         elif command in ("/assessment", "/summary", "/context") and not args:
             notice(
                 state,
                 teacher,
-                "Выберите ученика:",
-                buttons=tuple((p.name, command + " " + p.id) for p in state.students.values()),
+                "Выберите ученика." if state.students else "Сначала добавьте ученика.",
+                buttons=tuple((p.name, command + " " + p.id) for p in state.students.values())
+                or (("Добавить ученика", "/student"),),
             )
         elif command == "/choose" and len(args) == 1:
             job = state.jobs[args[0]]
@@ -307,26 +388,35 @@ class Orchestrator:
                 or job.result.is_stub
             ):
                 raise ValueError("not ready")
+            recipients = tuple(
+                (p.name, f"/send {job.id} {p.id}")
+                for p in state.students.values()
+                if p.user_id and (not job.student_id or job.student_id == p.id)
+            )
             notice(
                 state,
                 teacher,
-                "Кому выдать материалы?",
-                buttons=tuple(
-                    (p.name, f"/send {job.id} {p.id}")
-                    for p in state.students.values()
-                    if p.user_id and (not job.student_id or job.student_id == p.id)
-                ),
+                "Кому выдать материалы?" if recipients else "Подходящих подключённых учеников нет.",
+                buttons=recipients or (("Мои ученики", "/students"),),
             )
         elif command == "/students":
             notice(
                 state,
                 teacher,
                 "\n".join(
-                    f"{p.id}: {p.name} (@{p.username}); "
+                    p.name
+                    + (f" (@{p.username})" if p.username != "-" else "")
+                    + " — "
                     + ("подключён" if p.user_id else "не подключён")
                     for p in state.students.values()
                 )
                 or "Учеников пока нет.",
+                buttons=tuple(
+                    (f"Пригласить: {p.name}", f"/invite {p.id}")
+                    for p in state.students.values()
+                    if not p.user_id
+                )
+                + (("Добавить ученика", "/student"),),
             )
         elif command in ("/bind", "/unbind_pending") and len(args) == 2:
             pupil = state.students[args[0]]
@@ -337,14 +427,17 @@ class Orchestrator:
                 if not await unit.bind(claimant, pupil.id):
                     raise ValueError("already bound")
                 pupil.user_id = claimant
-                notice(state, claimant, STUDENT_HELP)
+                notice(state, claimant, STUDENT_HELP, buttons=STUDENT_MENU)
             pupil.pending_user_id = None
             notice(
                 state,
                 teacher,
-                "Привязка подтверждена."
+                f"Аккаунт ученика «{pupil.name}» подключён."
                 if command == "/bind"
-                else "Заявка отклонена. Создайте новое приглашение: /invite " + pupil.id,
+                else f"Заявка ученика «{pupil.name}» отклонена.",
+                buttons=(("Мои ученики", "/students"),)
+                if command == "/bind"
+                else (("Новое приглашение", f"/invite {pupil.id}"),),
             )
             if command != "/bind":
                 await unit.invite(secrets.token_urlsafe(24), pupil.id)  # revoke the old link
@@ -355,19 +448,46 @@ class Orchestrator:
             pupil.pending_user_id = None
             await self._invite(unit, teacher, pupil)
         elif command == "/topics":
-            notice(state, teacher, self.topics)
+            if isinstance(self.topics, str):
+                notice(state, teacher, self.topics)
+            else:
+                if len(args) > 2:
+                    raise ValueError("invalid catalog page")
+                text, buttons = self.topics.view(
+                    args[0] if args else "root", int(args[1]) if len(args) == 2 else 0
+                )
+                session = state.sessions.get(str(teacher))
+                if session and session.step != "lesson_topic":
+                    buttons = tuple(
+                        (label, action)
+                        for label, action in buttons
+                        if not action.startswith("/topic_select ")
+                    )
+                notice(state, teacher, text, buttons=buttons)
+        elif command == "/topic_select" and len(args) == 1 and isinstance(self.topics, TopicMenu):
+            session = state.sessions.get(str(teacher))
+            if session and session.step != "lesson_topic":
+                raise ValueError("another dialog is active")
+            topic = self.topics.selection(args[0])
+            if session is None:
+                session = Session(step="lesson_topic")
+                state.sessions[str(teacher)] = session
+            session.values["topic_label"] = self.topics.title(args[0])
+            await self._input(unit, teacher, teacher, session, topic, ())
         elif command == "/lesson":
             state.sessions[str(teacher)] = Session(step="lesson_topic")
-            notice(
-                state, teacher, "Введите тему или код из /topics. Контекст ученика не используется."
-            )
+            notice(state, teacher, "Введите тему занятия.", buttons=(("Темы", "/topics"),))
         elif (command in ("/assessment", "/summary", "/context") and len(args) == 1) or (
             command == "/assessment" and len(args) == 2
         ):
             pupil = state.students[args[0]]
             if command == "/context":
                 notice(
-                    state, teacher, "Полный журнал и краткий контекст.", files=context_files(pupil)
+                    state,
+                    teacher,
+                    f"Журнал и краткий контекст ученика «{pupil.name}».",
+                    files=context_files(pupil),
+                    buttons=(("Составить проверочную", f"/assessment {pupil.id}"),),
                 )
             elif command == "/summary":
                 state.sessions[str(teacher)] = Session(
@@ -376,6 +496,7 @@ class Orchestrator:
                 notice(
                     state,
                     teacher,
+                    f"Итог занятия для ученика «{pupil.name}». "
                     "Пришлите текст урока или субтитры TXT/SRT/VTT в UTF-8. "
                     "Пометьте реплики «Ученик:» и «Учитель:». Для аудио нужна расшифровка.",
                 )
@@ -392,16 +513,25 @@ class Orchestrator:
                     student_context=pupil.compact,
                     recent_topics=last_lesson_topics(pupil.journal),
                 )
-                notice(state, teacher, "Проверочная поставлена в очередь: " + job.id)
+                notice(
+                    state,
+                    teacher,
+                    f"{job_label(state, job)} поставлена в очередь.",
+                    buttons=(("Проверить статус", f"/result {job.id}"),),
+                )
         elif command in ("/history", "/status"):
+            jobs = sorted(state.jobs.values(), key=lambda item: item.created_at, reverse=True)[:30]
             notice(
                 state,
                 teacher,
-                "\n".join(
-                    f"{j.id}: {j.action} — {j.status}"
-                    for j in sorted(state.jobs.values(), key=lambda item: item.created_at)[-30:]
-                )
-                or "Запросов нет.",
+                "Последние запросы." if jobs else "Запросов пока нет.",
+                buttons=tuple(
+                    (
+                        f"{index}. {job_label(state, job)[:45]} — {JOB_STATUS[job.status]}",
+                        f"/result {job.id}",
+                    )
+                    for index, job in enumerate(jobs, 1)
+                ),
             )
         elif command == "/send" and len(args) == 2:
             job, pupil = state.jobs[args[0]], state.students[args[1]]
@@ -419,7 +549,10 @@ class Orchestrator:
                 notice(
                     state,
                     teacher,
-                    "Эта выдача уже сохранена. /result позволяет получить файлы снова.",
+                    "Эти материалы уже доставлены."
+                    if job.delivered_to_student
+                    else "Эти материалы уже поставлены в очередь доставки.",
+                    buttons=(("Открыть материалы", f"/result {job.id}"),),
                 )
                 return
             if job.action == AgentAction.BUILD_ASSESSMENT and (
@@ -429,8 +562,8 @@ class Orchestrator:
                 notice(
                     state,
                     teacher,
-                    "После подготовки изменился контекст или часть задач уже выдана. "
-                    f"Создайте проверочную заново: /assessment {pupil.id}",
+                    "После подготовки изменился контекст или часть задач уже выдана.",
+                    buttons=(("Собрать новую проверочную", f"/assessment {pupil.id}"),),
                 )
                 return
             files = tuple(f for f in job.result.files if f.audience == "student")
@@ -440,11 +573,20 @@ class Orchestrator:
             notice(
                 state,
                 pupil.user_id,
-                f"Материалы от преподавателя. Номер: {job.id}. "
-                f"/submit {job.id} — сдать; /hint {job.id} — подсказка.",
+                f"Преподаватель прислал материалы. {job_label(state, job)}.",
                 files=files,
+                buttons=assignment_buttons(job) + (("Мои материалы", "/assignments"),),
+                delivery_job_id=job.id,
             )
-            notice(state, teacher, "Материалы поставлены в очередь доставки ученику.")
+            notice(
+                state,
+                teacher,
+                f"Материалы для ученика «{pupil.name}» поставлены в очередь доставки.",
+                buttons=(
+                    ("Открыть материалы", f"/result {job.id}"),
+                    ("Составить занятие", "/lesson"),
+                ),
+            )
         elif command in ("/approve", "/correct", "/reject") and len(args) == 1:
             job = state.jobs[args[0]]
             if job.action != AgentAction.CHECK_HOMEWORK or job.status != "ready" or not job.result:
@@ -465,8 +607,7 @@ class Orchestrator:
                 notice(
                     state,
                     teacher,
-                    "Введите свой результат проверки. Он будет показан ученику "
-                    "после подтверждения. Заглушка не выставляет оценку.",
+                    "Введите отзыв о работе. Ученик получит его после подтверждения.",
                 )
         elif command == "/summary_text" and len(args) == 1:
             job = state.jobs[args[0]]
@@ -490,9 +631,7 @@ class Orchestrator:
                 and editing.step in ("summary_long", "summary_compact")
                 and (editing.values["job"] == job.id)
             ):
-                notice(
-                    state, teacher, "Завершите исправление итога и контекста или нажмите /cancel."
-                )
+                notice(state, teacher, "Завершите исправление итога и контекста или отмените ввод.")
                 return
             if not job.approved:
                 pupil = state.students[job.student_id]
@@ -500,7 +639,8 @@ class Orchestrator:
                     notice(
                         state,
                         teacher,
-                        "Контекст уже изменился. Обновите черновик через /summary_text " + job.id,
+                        "Контекст уже изменился. Обновите черновик.",
+                        buttons=(("Обновить черновик", f"/summary_text {job.id}"),),
                     )
                     return
                 stamp = datetime.now(UTC).isoformat(timespec="seconds")
@@ -518,7 +658,7 @@ class Orchestrator:
         elif command in ("/result", "/retry") and len(args) == 1:
             self._result(state, teacher, state.jobs[args[0]], command)
         else:
-            notice(state, teacher, TEACHER_HELP)
+            notice(state, teacher, TEACHER_HELP, buttons=TEACHER_MENU)
 
     async def _invite(self, unit: Unit, teacher: int, pupil: Pupil) -> None:
         token = secrets.token_urlsafe(24)
@@ -526,29 +666,39 @@ class Orchestrator:
         notice(
             unit.state,
             teacher,
-            f"Ученик {pupil.name}, ID {pupil.id}. Передайте ему ссылку "
+            f"Передайте ученику «{pupil.name}» эту ссылку "
             f"(действует 7 дней): https://t.me/{self.bot_username}?start=join_{token}\n"
-            "После Start подтвердите аккаунт ученика здесь.",
+            "Когда ученик откроет ссылку, здесь появятся кнопки для подтверждения.",
+            buttons=(("Мои ученики", "/students"), ("Добавить ученика", "/student")),
         )
 
     def _student(
         self, state: Workspace, user: int, pupil_id: str, command: str, args: list[str]
     ) -> None:
-        if command == "/assignments":
+        if command == "/assignments" or (command in ("/submit", "/hint", "/result") and not args):
+            operation = "/result" if command == "/assignments" else command
+            page = 0
+            if command == "/assignments" and args:
+                page = int(args[0])
+                operation = "/" + args[1] if len(args) == 2 else "/result"
+                if page < 0 or operation not in ("/result", "/submit", "/hint"):
+                    raise ValueError("invalid assignment page")
+            jobs = sorted(state.jobs.values(), key=lambda job: job.created_at, reverse=True)
+            issued = [job for job in jobs if job.published_to == pupil_id and job.result]
+            start = page * 15
+            buttons = tuple(
+                (f"{index}. {job_label(state, job)[:55]}", f"{operation} {job.id}")
+                for index, job in enumerate(issued[start : start + 15], start + 1)
+            )
+            if page > 0:
+                buttons += (("Назад", f"/assignments {page - 1} {operation[1:]}"),)
+            if start + 15 < len(issued):
+                buttons += (("Дальше", f"/assignments {page + 1} {operation[1:]}"),)
             notice(
                 state,
                 user,
-                "\n".join(
-                    f"{j.id}: {j.request.topic or 'Проверочная'}"
-                    for j in state.jobs.values()
-                    if j.published_to == pupil_id
-                )
-                or "Преподаватель пока не выдал материалы.",
-                buttons=tuple(
-                    ("Сдать " + j.id, "/submit " + j.id)
-                    for j in state.jobs.values()
-                    if j.published_to == pupil_id
-                ),
+                "Выбери работу." if issued else "Преподаватель пока не выдал материалы.",
+                buttons=buttons or STUDENT_MENU,
             )
         elif command in ("/submit", "/hint", "/result") and len(args) == 1:
             parent = state.jobs[args[0]]
@@ -559,14 +709,16 @@ class Orchestrator:
                     state,
                     user,
                     f"Лимит подсказок на сутки исчерпан ({self.hint_limit}). Попробуй ещё раз "
-                    "сам или сдай решение через /submit — преподаватель разберёт ошибки.",
+                    "сам или сдай решение — преподаватель разберёт ошибки.",
+                    buttons=(("Сдать работу", f"/submit {parent.id}"),),
                 )
             elif command == "/result":
                 notice(
                     state,
                     user,
-                    "Ваши материалы.",
+                    f"Твои материалы. {job_label(state, parent)}.",
                     files=tuple(f for f in parent.result.files if f.audience == "student"),
+                    buttons=assignment_buttons(parent) + (("Все материалы", "/assignments"),),
                 )
             else:
                 state.sessions[str(user)] = Session(
@@ -576,12 +728,13 @@ class Orchestrator:
                 notice(
                     state,
                     user,
-                    "Пришлите решение текстом, фото или документом; затем /done."
+                    "Пришли решение текстом, фото или документом. "
+                    "После первого сообщения появится кнопка «Отправить на проверку»."
                     if command == "/submit"
-                    else "Укажите номер задачи и на каком шаге застряли.",
+                    else "Напиши номер задачи и расскажи, на каком шаге застрял.",
                 )
         else:
-            notice(state, user, STUDENT_HELP)
+            notice(state, user, STUDENT_HELP, buttons=STUDENT_MENU)
 
     @staticmethod
     def _result(state: Workspace, user: int, job: Job, command: str) -> None:
@@ -589,17 +742,38 @@ class Orchestrator:
             if job.status != "failed":
                 raise ValueError("not failed")
             job.status, job.attempts, job.error = "queued", 0, ""
-            notice(state, user, "Запрос поставлен в очередь повторно: " + job.id)
-        elif job.result:
             notice(
                 state,
                 user,
-                job.result.text,
+                f"{job_label(state, job)} снова в очереди.",
+                buttons=(("Проверить статус", f"/result {job.id}"),),
+            )
+        elif job.result:
+            buttons = (
+                (("Выдать ученику", f"/choose {job.id}"),)
+                if job.action in (AgentAction.BUILD_LESSON, AgentAction.BUILD_ASSESSMENT)
+                and not job.published_to
+                and not job.result.is_stub
+                and any(file.audience == "student" for file in job.result.files)
+                else ()
+            )
+            notice(
+                state,
+                user,
+                f"{job_label(state, job)}. {job.result.text}",
                 files=job.result.files,
                 uploads=job.request.uploads if job.action == AgentAction.CHECK_HOMEWORK else (),
+                buttons=buttons,
             )
         else:
-            notice(state, user, job.status + (": " + job.error if job.error else ""))
+            notice(
+                state,
+                user,
+                f"{job_label(state, job)} — {JOB_STATUS[job.status]}.",
+                buttons=(("Повторить запрос", f"/retry {job.id}"),)
+                if job.status == "failed"
+                else (("Проверить статус", f"/result {job.id}"),),
+            )
 
     @staticmethod
     def _decision(state: Workspace, teacher: int, job: Job, decision: str, text: str) -> None:
@@ -611,8 +785,72 @@ class Orchestrator:
         job.decision = decision
         # Keep both original agent draft and separate teacher verdict for audit.
         job.teacher_verdict = text
-        notice(state, pupil.user_id, f"Преподаватель проверил работу {job.parent_id}:\n{text}")
-        notice(state, teacher, "Результат утверждён и поставлен в очередь доставки ученику.")
+        parent = state.jobs.get(job.parent_id)
+        work = f" «{parent.request.topic}»" if parent and parent.request.topic else ""
+        notice(
+            state,
+            pupil.user_id,
+            f"Преподаватель проверил твою работу{work}.\n{text}",
+            buttons=(("Мои материалы", "/assignments"),),
+        )
+        notice(
+            state,
+            teacher,
+            f"Отзыв для ученика «{pupil.name}» поставлен в очередь доставки.",
+            buttons=(("История запросов", "/history"),),
+        )
+
+    @staticmethod
+    def _transcript_pupils(state: Workspace, teacher: int, token: str) -> None:
+        notice(
+            state,
+            teacher,
+            "Расшифровка получена. Для какого ученика подготовить итог занятия?",
+            buttons=tuple(
+                (pupil.name, f"/transcript_for {token} {pupil.id}")
+                for pupil in state.students.values()
+            ),
+        )
+
+    def _stage_transcript(
+        self, state: Workspace, teacher: int, text: str, uploads: tuple[Upload, ...]
+    ) -> None:
+        if not state.students:
+            state.sessions.pop(str(teacher), None)
+            notice(
+                state,
+                teacher,
+                "Сначала добавьте ученика, затем пришлите расшифровку ещё раз.",
+                buttons=(("Добавить ученика", "/student"),),
+            )
+            return
+        token = new_id()
+        values = {"token": token, "work": "" if uploads else text}
+        if uploads:
+            values["upload"] = uploads[0].model_dump_json()
+        state.sessions[str(teacher)] = Session(step="summary_pick", values=values)
+        self._transcript_pupils(state, teacher, token)
+
+    @staticmethod
+    def _queue_summary(
+        state: Workspace, teacher: int, pupil: Pupil, text: str, uploads: tuple[Upload, ...]
+    ) -> None:
+        job = enqueue(
+            state,
+            teacher,
+            AgentAction.SUMMARIZE_LESSON,
+            student_id=pupil.id,
+            work="" if uploads else text,
+            uploads=uploads,
+            student_context=pupil.compact,
+        )
+        del state.sessions[str(teacher)]
+        notice(
+            state,
+            teacher,
+            f"{job_label(state, job)} поставлен в очередь.",
+            buttons=(("Проверить статус", f"/result {job.id}"),),
+        )
 
     async def _input(
         self,
@@ -628,7 +866,12 @@ class Orchestrator:
             if not 1 <= len(text.strip()) <= 100:
                 raise ValueError("name")
             values["name"], session.step = text.strip(), "student_username"
-            notice(state, user, "Введите Telegram @username ученика (или - если его нет).")
+            notice(
+                state,
+                user,
+                "Введи Telegram @username ученика или пропусти этот шаг.",
+                buttons=(("Пропустить", "/skip_username"),),
+            )
         elif session.step == "student_username":
             username = text.strip().removeprefix("@").removeprefix("https://t.me/")
             if username != "-" and not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{3,31}", username):
@@ -641,10 +884,11 @@ class Orchestrator:
             if not 1 <= len(text.strip()) <= 200:
                 raise ValueError("topic")
             values["topic"], session.step = text.strip(), "lesson_counts"
+            title = values.get("topic_label", values["topic"])
             notice(
                 state,
                 user,
-                "Сколько задач на занятие и на ДЗ? Два числа через пробел. "
+                f"Тема: {title}.\nСколько задач на занятие и на ДЗ? Два числа через пробел. "
                 "Занятие: 1–30; ДЗ: 0–20.",
             )
         elif session.step == "lesson_counts":
@@ -659,10 +903,11 @@ class Orchestrator:
             )
             values.update(lesson=str(request.lesson_count), homework=str(request.homework_count))
             session.step = "lesson_confirm"
+            title = values.get("topic_label", request.topic)
             notice(
                 state,
                 user,
-                f"Тема: {request.topic}. Занятие: {request.lesson_count}; "
+                f"Тема: {title}. Занятие: {request.lesson_count}; "
                 f"ДЗ: {request.homework_count}. Без контекста ученика. Подтвердить?",
                 buttons=(("Подтвердить", "/confirm"), ("Отмена", "/cancel")),
             )
@@ -676,8 +921,29 @@ class Orchestrator:
                 homework_count=int(values["homework"]),
             )
             del state.sessions[str(user)]
-            notice(state, user, "Подготовка поставлена в очередь: " + job.id)
-        elif session.step in ("submission", "hint_input", "summary_input"):
+            notice(
+                state,
+                user,
+                f"{job_label(state, job)} поставлено в очередь.",
+                buttons=(("Проверить статус", f"/result {job.id}"),),
+            )
+        elif session.step in ("summary_input", "summary_upload"):
+            if uploads and not is_transcript_attachment(uploads):
+                notice(
+                    state,
+                    user,
+                    "Пришлите один файл TXT, SRT или VTT либо вставьте расшифровку текстом.",
+                )
+                return
+            if not uploads and (not text.strip() or text == "/done"):
+                raise ValueError("empty transcript")
+            if session.step == "summary_upload":
+                self._stage_transcript(state, teacher, text, uploads)
+            else:
+                self._queue_summary(state, teacher, state.students[values["pupil"]], text, uploads)
+        elif session.step == "summary_pick":
+            self._transcript_pupils(state, teacher, values["token"])
+        elif session.step in ("submission", "hint_input"):
             if uploads and session.step == "hint_input":
                 raise ValueError("text hint only")
             if text != "/done":
@@ -693,16 +959,17 @@ class Orchestrator:
                 notice(
                     state,
                     user,
-                    "Добавлено. Можно прислать ещё файл; /done — отправить на проверку.",
+                    "Добавлено. Можно прислать ещё файл или отправить работу на проверку.",
+                    buttons=(("Отправить на проверку", "/done"),),
                 )
                 return
             if not values.get("work", "").strip() and not json.loads(values.get("uploads", "[]")):
                 raise ValueError("empty input")
-            action = {
-                "submission": AgentAction.CHECK_HOMEWORK,
-                "hint_input": AgentAction.GIVE_HINT,
-                "summary_input": AgentAction.SUMMARIZE_LESSON,
-            }[session.step]
+            action = (
+                AgentAction.CHECK_HOMEWORK
+                if session.step == "submission"
+                else AgentAction.GIVE_HINT
+            )
             parent = state.jobs.get(values.get("parent", ""))
             ids = (
                 (parent.result.homework_ids or parent.result.lesson_ids)
@@ -730,15 +997,25 @@ class Orchestrator:
                         else ()
                     )
                 ),
-                student_context=state.students[values["pupil"]].compact
-                if action == AgentAction.SUMMARIZE_LESSON
-                else "",
                 previous_hints=past_hints(state, values["pupil"], values.get("parent", ""))
                 if action == AgentAction.GIVE_HINT
                 else (),
             )
             del state.sessions[str(user)]
-            notice(state, user, "Запрос принят: " + job.id)
+            if action == AgentAction.CHECK_HOMEWORK:
+                notice(
+                    state,
+                    user,
+                    "Работа принята. Преподаватель получит её на проверку.",
+                    buttons=(("Мои материалы", "/assignments"),),
+                )
+            else:
+                notice(
+                    state,
+                    user,
+                    "Запрос на подсказку принят.",
+                    buttons=(("Мои материалы", "/assignments"),),
+                )
         elif session.step == "review_text":
             if not 1 <= len(text.strip()) <= 4000:
                 raise ValueError("verdict")
@@ -750,10 +1027,10 @@ class Orchestrator:
                 buttons=(("Подтвердить", "/confirm"), ("Отмена", "/cancel")),
             )
         elif session.step == "review_confirm" and text == "/confirm":
+            del state.sessions[str(user)]
             self._decision(
                 state, teacher, state.jobs[values["job"]], values["decision"], values["text"]
             )
-            del state.sessions[str(user)]
         elif session.step == "summary_long":
             if not 1 <= len(text.strip()) <= 12000 or len(text.split()) > 200:
                 raise ValueError("summary")
@@ -767,7 +1044,8 @@ class Orchestrator:
                 user,
                 "Введите обновлённый краткий контекст ученика целиком (до 6000 символов). "
                 "Сохраните сведения прошлых занятий. Для проверочной укажите отдельной строкой "
-                "«Пройдено: код или название темы из /topics».\nТекущий контекст:\n" + current,
+                "«Пройдено: код или название темы».\nТекущий контекст:\n" + current,
+                buttons=(("Темы", "/topics"),),
             )
         elif session.step == "summary_compact":
             if not 1 <= len(text.strip()) <= 6000:
@@ -792,4 +1070,4 @@ class Orchestrator:
                 buttons=(("Сохранить", "/confirm_summary " + job.id),),
             )
         else:
-            notice(state, user, "Завершите текущий шаг или /cancel.")
+            notice(state, user, "Завершите текущий шаг или отмените ввод.")

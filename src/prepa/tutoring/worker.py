@@ -8,11 +8,29 @@ from uuid import uuid4
 
 from prepa.agents.orchestrator.router import AgentAction, AgentRouter
 from prepa.schemas.tutoring import ToolRequest, ToolResult
-from prepa.tutoring.orchestrator import notice
+from prepa.tutoring.orchestrator import job_label, notice
 from prepa.tutoring.repository import Repository
-from prepa.tutoring.state import Job, Notice
+from prepa.tutoring.state import Job, Notice, Workspace
 
 logger = logging.getLogger(__name__)
+
+
+def _notify_failure(state: Workspace, teacher: int, job: Job) -> None:
+    notice(
+        state,
+        teacher,
+        f"{job_label(state, job)}. {job.error}",
+        buttons=(("Повторить обработку", "/retry " + job.id),),
+    )
+    if job.actor_id != teacher and job.action in (
+        AgentAction.CHECK_HOMEWORK,
+        AgentAction.GIVE_HINT,
+    ):
+        notice(
+            state,
+            job.actor_id,
+            "Не удалось обработать запрос. Преподаватель может повторить обработку.",
+        )
 
 
 class Worker:
@@ -33,8 +51,8 @@ class Worker:
         async with self.repository.transaction(teacher) as unit:
             for job in sorted(unit.state.jobs.values(), key=lambda item: item.created_at):
                 if job.status == "running" and job.lease_until < time.time() and job.attempts >= 3:
-                    job.status, job.error = "failed", "Обработка прервана. /retry " + job.id
-                    notice(unit.state, teacher, job.error)
+                    job.status, job.error = "failed", "Обработка прервана."
+                    _notify_failure(unit.state, teacher, job)
                 if job.status == "queued" or (
                     job.status == "running" and job.lease_until < time.time()
                 ):
@@ -52,27 +70,26 @@ class Worker:
         except ValueError as exc:
             # Local lesson errors are safe fixed diagnostics; provider errors are never echoed.
             error = (
-                str(exc)[:500]
+                str(exc).replace("/topics", "меню «Темы»")[:500]
                 if claimed.action == AgentAction.BUILD_LESSON
                 else "Некорректный результат инструмента."
             )
         except Exception:
             logger.exception("Tutoring tool failed: %s", claimed.action, exc_info=False)
-            error = "Инструмент не завершил запрос. Повторите через /retry " + claimed.id
+            error = "Не удалось завершить обработку."
         async with self.repository.transaction(teacher) as unit:
             job = unit.state.jobs[claimed.id]
             if job.status != "running" or job.token != claimed.token:
                 return True
             job.status, job.result, job.error = "ready" if result else "failed", result, error
             if result is None:
-                notice(unit.state, teacher, f"Запрос {job.id}: {error}")
+                _notify_failure(unit.state, teacher, job)
                 return True
             if job.action == AgentAction.CHECK_HOMEWORK:
-                pupil = unit.state.students[job.student_id]
                 notice(
                     unit.state,
                     teacher,
-                    f"Работа ученика {pupil.name}, запрос {job.id}.\n"
+                    f"{job_label(unit.state, job)}\n"
                     + job.request.work[:12000]
                     + "\n\n"
                     + result.text,
@@ -87,14 +104,30 @@ class Worker:
                     unit.state,
                     job.actor_id,
                     "Работа передана преподавателю. Итог придёт после его подтверждения.",
+                    buttons=(("Открыть задание", "/result " + job.parent_id),)
+                    if job.parent_id
+                    else (),
                 )
             elif job.action == AgentAction.GIVE_HINT:
-                notice(unit.state, job.actor_id, result.text)
+                notice(
+                    unit.state,
+                    job.actor_id,
+                    result.text.replace(
+                        "через /submit: преподаватель", "кнопкой «Сдать работу». Преподаватель"
+                    ),
+                    buttons=(
+                        ("Спросить о задаче", "/hint " + job.parent_id),
+                        ("Сдать работу", "/submit " + job.parent_id),
+                    )
+                    if job.parent_id
+                    else (),
+                )
             elif job.action == AgentAction.SUMMARIZE_LESSON:
                 notice(
                     unit.state,
                     teacher,
-                    result.text
+                    f"{job_label(unit.state, job)}\n"
+                    + result.text
                     + (
                         "\n\nИтог:\n" + result.summary + "\n\nКраткий контекст:\n" + result.compact
                         if result.summary
@@ -108,16 +141,23 @@ class Worker:
                     ),
                 )
             elif job.action == AgentAction.BUILD_ASSESSMENT and not result.files:
-                notice(unit.state, teacher, result.text)
+                notice(
+                    unit.state,
+                    teacher,
+                    f"{job_label(unit.state, job)}\n"
+                    + result.text.replace("/topics", "меню «Темы»"),
+                )
             else:
                 notice(
                     unit.state,
                     teacher,
-                    f"Запрос {job.id}: {result.text}\n"
-                    f"/send {job.id} ID_УЧЕНИКА — выдать; /result {job.id} — файлы снова.",
+                    f"{job_label(unit.state, job)}\n{result.text}",
                     files=result.files,
-                    buttons=(("Выдать ученику", "/choose " + job.id),)
-                    if not result.is_stub
+                    buttons=(
+                        ("Выдать ученику", "/choose " + job.id),
+                        ("Открыть материалы", "/result " + job.id),
+                    )
+                    if result.files and not result.is_stub
                     else (),
                 )
         return True
@@ -147,7 +187,18 @@ class Worker:
                     )
         else:
             async with self.repository.transaction(teacher) as unit:
-                unit.state.outbox.pop(outgoing.id, None)
+                state = unit.state
+                delivered = state.outbox.pop(outgoing.id, None)
+                job = state.jobs.get(delivered.delivery_job_id) if delivered else None
+                pupil = state.students.get(job.published_to) if job else None
+                if job and pupil:
+                    job.delivered_to_student = True
+                    notice(
+                        state,
+                        teacher,
+                        f"Материалы отправлены ученику «{pupil.name}».",
+                        buttons=(("Открыть материалы", "/result " + job.id),),
+                    )
         return True
 
     async def run_jobs(self) -> None:

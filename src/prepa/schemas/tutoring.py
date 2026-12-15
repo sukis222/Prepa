@@ -66,5 +66,9 @@ class ToolResult(Contract):
     task_ids: tuple[str, ...] = ()
 
 
-class Intent(Contract):
-    action: Literal["lesson", "assessment", "summary", "hint", "submit", "help"]
+class TeacherIntent(Contract):
+    action: Literal["lesson", "assessment", "summary", "help"]
+
+
+class StudentIntent(Contract):
+    action: Literal["hint", "submit", "help", "unsupported"]

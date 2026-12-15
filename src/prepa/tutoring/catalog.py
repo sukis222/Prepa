@@ -52,7 +52,7 @@ class LocalCatalog:
     def topics(self) -> list[tuple[str, Path]]:
         result = []
         parents: dict[str, str] = {}
-        for line in self.index.read_text().splitlines():
+        for line in self.index.read_text(encoding="utf-8").splitlines():
             title = re.match(r"\s*-\s+(\d+(?:\.\d+)*)\.\s+(.+?)(?: —|$)", line)
             prefix = ""
             if title:
@@ -108,7 +108,7 @@ class LocalCatalog:
         cards: dict[str, Card] = {}
         hashes: set[str] = set()
         for path in dict.fromkeys(paths):
-            text = path.read_text().split(r"\begin{document}", 1)[-1]
+            text = path.read_text(encoding="utf-8").split(r"\begin{document}", 1)[-1]
             intro = re.split(r"(?m)^\s*\\BankTask\s*(?=\{)", text, maxsplit=1)[0]
             # A standalone BankTask call, never its macro definition or a comment.
             for match in re.finditer(r"(?m)^\s*\\BankTask\s*(?=\{)", text):

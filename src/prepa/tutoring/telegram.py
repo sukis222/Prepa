@@ -31,8 +31,9 @@ from prepa.tutoring.homework import HomeworkTool, exam_lines
 from prepa.tutoring.orchestrator import Orchestrator
 from prepa.tutoring.repository import PostgresWorkflow
 from prepa.tutoring.state import Notice
-from prepa.tutoring.summary import TutorSummarizer
+from prepa.tutoring.summary import TutorSummarizer, is_transcript_attachment
 from prepa.tutoring.tools import build_router
+from prepa.tutoring.topics import TopicMenu
 from prepa.tutoring.worker import Worker
 
 logger = logging.getLogger(__name__)
@@ -141,13 +142,9 @@ async def summarize_transcript(
 ) -> ToolResult:
     if not request.uploads:
         return await summarizer(request)
-    upload = request.uploads[0]
-    if (
-        len(request.uploads) != 1
-        or upload.kind != "document"
-        or Path(upload.name).suffix.casefold() not in {".txt", ".srt", ".vtt"}
-    ):
+    if not is_transcript_attachment(request.uploads):
         return ToolResult(text="Пришлите готовую расшифровку текстом или одним файлом TXT/SRT/VTT.")
+    upload = request.uploads[0]
     file = await bot.get_file(upload.file_id)
     if not file.file_path or file.file_size is None or file.file_size > 400003:
         return ToolResult(text="Пришлите расшифровку в UTF-8 длиной до 100000 символов.")
@@ -191,9 +188,7 @@ def positive(name: str, default: int) -> int:
 async def run(settings: Settings) -> None:
     root = await asyncio.to_thread(Path(os.environ.get("KNOWLEDGE_ROOT", ".")).resolve)
     catalog = LocalCatalog(root)
-    topics = "Темы ручной базы (можно вводить код):\n" + "\n".join(
-        dict.fromkeys(title for title, _ in catalog.topics())
-    )
+    topics = await asyncio.to_thread(TopicMenu.from_catalog, catalog)
     repository = PostgresWorkflow(settings.database_url)
     classify_intent = os.environ.get("TUTORING_ROUTER") == "llm"
     async with Bot(settings.token) as bot, ModelRegistry() as models:
