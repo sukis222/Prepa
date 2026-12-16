@@ -57,6 +57,9 @@ class MemoryRepository:
     async def owners(self):
         return list(self.states)
 
+    async def granted(self, user):
+        return user in self.states and Workspace.model_validate(self.states[user]).granted_by_code
+
     def read(self, owner=1):
         return Workspace.model_validate(self.states[owner])
 
@@ -461,5 +464,41 @@ def test_unsupported_student_intent_replies_without_starting_a_workflow():
         assert "Сдать работу" in dict(reply.buttons)
         assert "/submit" not in reply.text and "/help" not in reply.text
         assert not state.jobs and not state.sessions
+
+    asyncio.run(scenario())
+
+
+def test_demo_access_code_makes_a_teacher_and_keeps_pupils_out():
+    async def scenario():
+        repo = MemoryRepository()
+        service = Orchestrator(repo, frozenset({1}), "bot", "topics", access_code="demo-code-1")
+        closed = Orchestrator(repo, frozenset({1}), "bot", "topics")
+        serial = 0
+
+        async def say(service, user, text, **kwargs):
+            nonlocal serial
+            serial += 1
+            return await service.handle(user, text, event_id=str(serial), **kwargs)
+
+        assert "приглашение" in (await say(service, 50, "/start")).casefold()
+        assert "неверный" in await say(service, 50, "/start teacher_wrong")
+        assert "неверный" in await say(closed, 50, "/start teacher_demo-code-1")
+        assert 50 not in repo.states
+        assert await say(service, 50, "/start teacher_demo-code-1") is None
+        assert repo.read(50).granted_by_code and await service.is_teacher(50)
+        assert not await closed.is_teacher(50)  # the code switched off revokes demo teachers
+        # The demo teacher works like an allowlisted one: invite a pupil and bind them.
+        for text in ("/student", "Пётр", "-"):
+            await say(service, 50, text)
+        state = repo.read(50)
+        pupil = next(iter(state.students.values()))
+        token = re.search(r"join_([\w-]+)", list(state.outbox.values())[-1].text)[1]
+        assert "Заявка" in await say(service, 60, "/start join_" + token)
+        await say(service, 50, f"/bind {pupil.id} 60")
+        assert await repo.resolve(60) == (50, pupil.id)
+        # A bound pupil cannot turn into a teacher, an allowlisted teacher keeps the role.
+        assert "ученик" in await say(service, 60, "/start teacher_demo-code-1")
+        assert await say(service, 1, "/start teacher_demo-code-1") is None
+        assert not repo.read(1).granted_by_code
 
     asyncio.run(scenario())

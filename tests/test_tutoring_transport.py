@@ -254,6 +254,10 @@ def test_pg_transaction_and_lookups(monkeypatch):
         assert await repo.resolve(99) is None
         assert await repo.invitation("bad") is None
         assert await repo.owners() == [1, 2]
+        cursor.fetchone.return_value = ("true",)
+        assert await repo.granted(5)
+        cursor.fetchone.return_value = None
+        assert not await repo.granted(6)
 
     asyncio.run(scenario())
 
@@ -410,3 +414,41 @@ def test_invalid_transcript_files_never_reach_the_model(
     assert result.text and not result.summary
     assert bool(bot.download_file.await_count) == download
     summarize.assert_not_awaited()
+
+
+@pytest.mark.parametrize("code", ["", "demo-code-1"])
+def test_startup_with_demo_access_code(monkeypatch, code):
+    async def scenario():
+        bot = AsyncMock()
+        bot.get_me.return_value = SimpleNamespace(username="bot")
+        manager = AsyncMock()
+        manager.__aenter__.return_value = bot
+        monkeypatch.setattr(telegram, "Bot", lambda _: manager)
+        dispatcher = SimpleNamespace(include_router=MagicMock(), start_polling=AsyncMock())
+        monkeypatch.setattr(telegram, "Dispatcher", lambda: dispatcher)
+        monkeypatch.setattr(telegram.LocalCatalog, "topics", lambda _: [])
+        monkeypatch.setattr(telegram.Worker, "run_jobs", AsyncMock())
+        monkeypatch.setattr(telegram.Worker, "run_outbox", AsyncMock())
+        worker_factory = MagicMock(wraps=telegram.Worker)
+        create_router = MagicMock(wraps=telegram.create_router)
+        monkeypatch.setattr(telegram, "Worker", worker_factory)
+        monkeypatch.setattr(telegram, "create_router", create_router)
+        monkeypatch.setenv("TUTORING_ROUTER", "commands")
+        monkeypatch.delenv("TUTORING_SUMMARIZER", raising=False)
+        monkeypatch.setenv("TEACHER_ACCESS_CODE", code)
+        settings = SimpleNamespace(database_url="unused", token="t", teacher_ids=frozenset({1}))
+        await telegram.run(settings)
+        assert create_router.call_args.args[0].access_code == code
+        expected = None if code else frozenset({1})
+        assert worker_factory.call_args.args[3] == expected
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("code", ["short", "has space here", "кириллица-код"])
+def test_startup_rejects_a_malformed_access_code(monkeypatch, code):
+    monkeypatch.setenv("TEACHER_ACCESS_CODE", code)
+    monkeypatch.setattr(telegram.LocalCatalog, "topics", lambda _: [])
+    settings = SimpleNamespace(database_url="unused", token="t", teacher_ids=frozenset({1}))
+    with pytest.raises(ValueError, match="TEACHER_ACCESS_CODE"):
+        asyncio.run(telegram.run(settings))

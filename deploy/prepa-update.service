@@ -1,0 +1,9 @@
+[Unit]
+Description=Deploy the latest green commit of Prepa main
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/prepa-update
+TimeoutStartSec=30min
