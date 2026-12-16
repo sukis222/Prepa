@@ -7,6 +7,8 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from aiogram.exceptions import TelegramBadRequest
+from aiogram.methods import EditMessageText
 from aiogram.types import Chat, Message
 from test_tutoring import MemoryRepository
 
@@ -111,12 +113,13 @@ def test_delivery_projects_media_and_keyboard():
         id="a",
         recipient=1,
         text="long" * 1001,
-        buttons=(("OK", "/confirm"),),
+        buttons=(("OK", "/confirm"), ("Меню", "/help")),
         files=(StoredFile(name="test.pdf", content_base64=base64.b64encode(b"pdf").decode()),),
         uploads=tuple(Upload(kind=k, file_id=k) for k in ("photo", "document", "audio", "voice")),
     )
     asyncio.run(telegram.deliver(bot, item))
     assert bot.send_message.await_count == 3
+    assert len(bot.send_message.call_args.kwargs["reply_markup"].inline_keyboard) == 1
     assert (
         bot.send_message.call_args.kwargs["reply_markup"].inline_keyboard[0][0].callback_data
         == "/confirm"
@@ -177,6 +180,47 @@ def test_chat_cleanup_survives_worker_restart_and_preserves_results():
         assert delete.await_args.args == (1, 102)
         assert not deliver.await_args.args[0].transient
         assert not repo.read().transient_messages
+
+    asyncio.run(scenario())
+
+
+def test_transient_steps_reuse_message_and_leave_files_separate():
+    async def scenario():
+        repo = MemoryRepository()
+        bot = AsyncMock()
+        bot.send_message.return_value = SimpleNamespace(message_id=101)
+        worker = Worker(
+            repo,
+            AsyncMock(),
+            lambda item: telegram.deliver(bot, item),
+            edit_notice=lambda item, message_id: telegram.edit_notice(bot, item, message_id),
+        )
+
+        async def send(text, **kwargs):
+            async with repo.transaction(1) as unit:
+                notice(unit.state, 1, text, transient=True, **kwargs)
+            assert await worker.flush(1)
+
+        await send("Выберите ученика")
+        await send("Пришлите решение", buttons=(("Подтвердить", "/done"),))
+        assert bot.send_message.await_count == 1
+        edited = bot.edit_message_text.await_args.kwargs
+        assert edited["message_id"] == 101 and edited["text"] == "Пришлите решение"
+        assert edited["reply_markup"].inline_keyboard[0][0].callback_data == "/done"
+
+        method = EditMessageText(chat_id=1, message_id=101, text="Проверка")
+        bot.edit_message_text.side_effect = TelegramBadRequest(method, "message is not modified")
+        await send("Пришлите решение", buttons=(("Подтвердить", "/done"),))
+        assert bot.send_message.await_count == 1
+
+        bot.edit_message_text.side_effect = TelegramBadRequest(method, "message to edit not found")
+        bot.send_message.return_value = SimpleNamespace(message_id=102)
+        await send("Работа принята на проверку.")
+        assert repo.read().transient_messages == {1: [102]}
+        await send("PDF", files=(StoredFile(name="result.pdf", content_base64="cGRm"),))
+        assert bot.edit_message_text.await_count == 3
+        bot.send_document.assert_awaited_once()
+        bot.delete_message.assert_not_awaited()
 
     asyncio.run(scenario())
 

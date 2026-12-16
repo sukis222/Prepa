@@ -21,6 +21,7 @@ PAGE_SIZE = 8
 ROOT_PAGE_SIZE = 11
 SECTION = re.compile(r"<summary>(\d+)\.\s+(.+?)</summary>")
 TOPIC = re.compile(r"\s*-\s+(\d+(?:\.\d+)+)\.\s+(.+)")
+TOPIC_CODE = re.compile(r"\d+(?:\.\d+)+")
 TASK_LINK = re.compile(r"\]\(([^)]+/task-[^)]+\.tex)\)")
 TOPIC_TASK = re.compile(r"task-(\d+(?:-\d+)+)")
 EXAM_ROW = re.compile(r"\|\s*(\d{1,2})\s*\|\s*\[([^\]]+)\]\(([^)]+)\)")
@@ -138,6 +139,12 @@ class TopicMenu:
             code: self.title(code)
             for code in self._children.get(ROOT, ())
             if code.isascii() and code.isdecimal() and self._topics[code].query
+        }
+
+    def syllabus(self) -> dict[str, str]:
+        """Return the numbered topics, including those without linked tasks."""
+        return {
+            code: topic.title for code, topic in self._topics.items() if TOPIC_CODE.fullmatch(code)
         }
 
     def has_full_exam(self, part: int) -> bool:

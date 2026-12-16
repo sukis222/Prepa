@@ -147,7 +147,7 @@ def test_full_teacher_student_flow_survives_reconstruction(tmp_path):
         await press(1, "Подтвердить ученика")
         assert await repo.resolve(10) == (1, pupil.id)
         assert await repo.invitation(token) is None
-        await press(1, "Меню")
+        await say(1, "/help")
         await press(1, "Составить занятие")
         await say(1, "1.1")
         await say(1, "2 2")
@@ -183,7 +183,7 @@ def test_full_teacher_student_flow_survives_reconstruction(tmp_path):
         assert hint_job.request.previous_hints == ()
         await worker.process(1)
         assert repo.read().jobs[hint_job.id].result.is_stub
-        await press(10, "Меню")
+        await say(10, "/help")
         await press(10, "Сдать работу")
         await press(10, "1. Занятие «1.1»")
         await say(10, "Моё решение", uploads=(Upload(kind="photo", file_id="telegram-photo"),))
@@ -234,7 +234,7 @@ def test_full_teacher_student_flow_survives_reconstruction(tmp_path):
         assert repo.read().jobs[job_id].delivered_to_student
         delivered = [n for n in sent if n.recipient == 1 and "Материалы отправлены" in n.text]
         assert len(delivered) == 1 and "Андрей" in delivered[0].text
-        assert job_id not in delivered[0].text and "Меню" in dict(delivered[0].buttons)
+        assert job_id not in delivered[0].text and "Меню" not in dict(delivered[0].buttons)
         assert any(n.recipient == 10 and "Верно 1" in n.text for n in sent)
 
     asyncio.run(scenario())

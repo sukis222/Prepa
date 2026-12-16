@@ -9,7 +9,7 @@ from io import BytesIO
 from pathlib import Path
 
 from aiogram import Bot, Dispatcher, Router
-from aiogram.exceptions import TelegramAPIError
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 from aiogram.types import (
     BotCommand,
     BotCommandScopeChat,
@@ -43,9 +43,11 @@ from prepa.tutoring.worker import Worker
 logger = logging.getLogger(__name__)
 
 
-async def deliver(bot: Bot, item: Notice, *, native_menu: bool = False) -> tuple[int, ...]:
-    buttons = () if native_menu and item.buttons in (TEACHER_MENU, STUDENT_MENU) else item.buttons
-    keyboard = (
+def notice_keyboard(item: Notice, native_menu: bool) -> InlineKeyboardMarkup | None:
+    buttons = tuple((label, command) for label, command in item.buttons if command != "/help")
+    if native_menu and buttons in (TEACHER_MENU, STUDENT_MENU):
+        buttons = ()
+    return (
         InlineKeyboardMarkup(
             inline_keyboard=[
                 [InlineKeyboardButton(text=label, callback_data=command)]
@@ -55,6 +57,27 @@ async def deliver(bot: Bot, item: Notice, *, native_menu: bool = False) -> tuple
         if buttons
         else None
     )
+
+
+async def edit_notice(
+    bot: Bot, item: Notice, message_id: int, *, native_menu: bool = False
+) -> bool:
+    if not item.text or len(item.text) > 2000:
+        return False
+    try:
+        await bot.edit_message_text(
+            chat_id=item.recipient,
+            message_id=message_id,
+            text=item.text,
+            reply_markup=notice_keyboard(item, native_menu),
+        )
+    except TelegramBadRequest as exc:
+        return "message is not modified" in exc.message.lower()
+    return True
+
+
+async def deliver(bot: Bot, item: Notice, *, native_menu: bool = False) -> tuple[int, ...]:
+    keyboard = notice_keyboard(item, native_menu)
     keyboard_on_file = bool(
         item.files and any(cmd.startswith("/choose ") for _, cmd in item.buttons)
     )
@@ -262,6 +285,7 @@ async def run(settings: Settings) -> None:
     catalog = LocalCatalog(root)
     topics = await asyncio.to_thread(TopicMenu.from_catalog, catalog)
     repository = PostgresWorkflow(settings.database_url)
+    task_topics = await asyncio.to_thread(homework_topics, catalog)
     router_mode = os.environ.get("TUTORING_ROUTER", "auto")
     async with Bot(settings.token) as bot, ModelRegistry() as models:
         llm = None
@@ -281,6 +305,7 @@ async def run(settings: Settings) -> None:
             topics,
             llm,
             hint_limit=positive("HINT_DAILY_LIMIT", 10),
+            task_topics=task_topics,
         )
         documents = BankDocuments(root, engine=os.environ.get("LATEX_ENGINE", "xelatex"))
         summarizer = TutorSummarizer(summary_llm)
@@ -293,7 +318,7 @@ async def run(settings: Settings) -> None:
             HomeworkChecker(checker_llm) if checker_llm else None,
             lambda upload: fetch_upload(bot, upload),
             await asyncio.to_thread(exam_lines, root),
-            await asyncio.to_thread(homework_topics, catalog) if checker_llm else None,
+            task_topics,
         )
         hint_llm = models.get(Role.HINT)
         coach = HintTool(HintCoach(hint_llm) if hint_llm else None, positive("HINT_TASK_LIMIT", 3))
@@ -310,6 +335,9 @@ async def run(settings: Settings) -> None:
             lambda item: deliver(bot, item, native_menu=True),
             settings.teacher_ids,
             delete_message=lambda chat_id, message_id: delete_message(bot, chat_id, message_id),
+            edit_notice=lambda item, message_id: edit_notice(
+                bot, item, message_id, native_menu=True
+            ),
         )
         dispatcher = Dispatcher()
         await bot.set_my_commands(menu_commands(STUDENT_MENU))

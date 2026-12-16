@@ -28,6 +28,8 @@ from prepa.tutoring.catalog import (
     full_exam_part,
     is_broad_topic,
 )
+from prepa.tutoring.homework import HOMEWORK_PRACTICE
+from prepa.tutoring.progress import NOT_COMPLETED, topic_progress
 from prepa.tutoring.repository import Repository, Unit
 from prepa.tutoring.state import Job, Notice, Pupil, Session, Workspace
 from prepa.tutoring.summary import has_transcript_roles, is_transcript_attachment
@@ -50,6 +52,7 @@ TEACHER_MENU = (
 )
 STUDENT_MENU = (
     ("Мои материалы", "/assignments"),
+    ("Статус", "/status"),
     ("Сдать работу", "/submit"),
     ("Попросить подсказку", "/hint"),
 )
@@ -131,7 +134,33 @@ def assignment_buttons(job: Job) -> tuple[tuple[str, str], ...]:
     )
 
 
-def homework_status(state: Workspace, pupil_id: str) -> tuple[Job | None, bool]:
+def latest_submission(state: Workspace, pupil_id: str, parent_id: str = "") -> Job | None:
+    return max(
+        (
+            job
+            for job in state.jobs.values()
+            if job.action == AgentAction.CHECK_HOMEWORK
+            and job.student_id == pupil_id
+            and (not parent_id or job.parent_id == parent_id)
+        ),
+        key=lambda job: job.created_at,
+        default=None,
+    )
+
+
+def submission_status(job: Job | None) -> str:
+    if job is None:
+        return "Ещё не отправлено на проверку."
+    if job.decision == "revise":
+        return "На доработке."
+    if job.decision:
+        return "Проверено."
+    if job.status == "failed":
+        return "Проверку нужно повторить."
+    return "На проверке."
+
+
+def homework_status(state: Workspace, pupil_id: str) -> tuple[Job | None, Job | None]:
     """Find the most recently issued homework and whether its submission reached the queue."""
     assignment = max(
         (
@@ -150,12 +179,7 @@ def homework_status(state: Workspace, pupil_id: str) -> tuple[Job | None, bool]:
         key=lambda job: job.delivered_at or job.created_at,
         default=None,
     )
-    submitted = assignment is not None and any(
-        job.action == AgentAction.CHECK_HOMEWORK
-        and job.student_id == pupil_id
-        and job.parent_id == assignment.id
-        for job in state.jobs.values()
-    )
+    submitted = latest_submission(state, pupil_id, assignment.id) if assignment else None
     return assignment, submitted
 
 
@@ -174,10 +198,8 @@ def notice(
     delivery_job_id: str = "",
     transient: bool = False,
 ) -> None:
-    navigation = ("Отмена", "/cancel") if str(user_id) in state.sessions else ("Меню", "/help")
-    shows_menu = navigation[1] == "/help" and buttons in (TEACHER_MENU, STUDENT_MENU)
-    if not shows_menu and not any(command == navigation[1] for _, command in buttons):
-        buttons += (navigation,)
+    if str(user_id) in state.sessions and not any(command == "/cancel" for _, command in buttons):
+        buttons += (("Отмена", "/cancel"),)
     item = Notice(
         id=new_id(),
         recipient=user_id,
@@ -255,7 +277,32 @@ def issued_tasks(state: Workspace, pupil_id: str) -> tuple[set[str], tuple[TaskC
     return ids, tuple(cards)
 
 
-def context_files(pupil: Pupil) -> tuple[StoredFile, ...]:
+def context_files(
+    pupil: Pupil, syllabus: dict[str, str] | None = None, progress: dict[str, str] | None = None
+) -> tuple[StoredFile, ...]:
+    syllabus = syllabus or {}
+    progress = progress or {}
+    studied = dict.fromkeys(
+        topic for entry in pupil.journal if (topic := last_lesson_topics([entry]))
+    )
+    study_order = "\n".join(f"- {topic}" for topic in studied)
+    covered = "\n".join(
+        f"- {code}. {syllabus.get(code, code)} — {status}" for code, status in progress.items()
+    )
+    compact = "\n\n".join(
+        filter(
+            None,
+            (
+                pupil.compact,
+                f"## Темы занятий по порядку\n{study_order}" if study_order else "",
+                f"## Подтверждённые результаты\n{covered}" if covered else "",
+            ),
+        )
+    )
+    statuses = "\n".join(
+        f"- {code}. {title} — **{progress.get(code, NOT_COMPLETED)}**"
+        for code, title in syllabus.items()
+    )
     return tuple(
         StoredFile(
             name=name,
@@ -265,13 +312,10 @@ def context_files(pupil: Pupil) -> tuple[StoredFile, ...]:
         )
         for name, text in (
             (
-                "Журнал занятий.md",
-                "\n\n".join(pupil.journal) or "Подтверждённых занятий пока нет.",
-            ),
-            (
                 "Краткий контекст.md",
-                pupil.compact or "Подтверждённого краткого контекста пока нет.",
+                compact or "Подтверждённого краткого контекста пока нет.",
             ),
+            ("Статусы тем.md", statuses or "Темы пока не загружены."),
         )
     )
 
@@ -286,11 +330,28 @@ class Orchestrator:
         llm: StructuredLLM | None = None,
         hint_limit: int = 10,
         catalog: LocalCatalog | None = None,
+        *,
+        task_topics: dict[str, tuple[str, ...]] | None = None,
     ):
         self.repository, self.teacher_ids = repository, teacher_ids
         self.bot_username, self.topics, self.llm = bot_username, topics, llm
         self.hint_limit = hint_limit
         self.catalog = catalog
+        self.task_topics = task_topics or {}
+
+    def _context_files(self, state: Workspace, pupil: Pupil) -> tuple[StoredFile, ...]:
+        syllabus = self.topics.syllabus() if isinstance(self.topics, TopicMenu) else {}
+        return context_files(pupil, syllabus, topic_progress(state, pupil.id, self.task_topics))
+
+    def _assessment_context(self, state: Workspace, pupil: Pupil) -> str:
+        compact = pupil.compact
+        lines = set(compact.splitlines())
+        for code in topic_progress(state, pupil.id, self.task_topics):
+            line = f"{HOMEWORK_PRACTICE} {code}"
+            combined = "\n".join(filter(None, (compact, line)))
+            if line not in lines and len(combined) <= 6000:
+                compact = combined
+        return compact
 
     def teacher_allowed(self, user_id: int) -> bool:
         return self.teacher_ids is None or user_id in self.teacher_ids
@@ -354,6 +415,7 @@ class Orchestrator:
                 if event_id in unit.state.processed:
                     return None
                 session = unit.state.sessions.get(str(user_id))
+                latest = latest_submission(unit.state, student_id) if student_id else None
             idle = session is None
             lesson_topic = not student_id and session is not None and session.step == "lesson_topic"
             missing = (
@@ -362,8 +424,10 @@ class Orchestrator:
                 else ()
             )
             lesson_followup = bool(missing)
-            if (idle or lesson_topic or lesson_followup) and (
-                student_id or not has_transcript_roles(text)
+            if (
+                (idle or lesson_topic or lesson_followup)
+                and not (student_id and (session or latest and latest.decision == "revise"))
+                and (student_id or not has_transcript_roles(text))
             ):
                 try:
                     intent = await classify_intent(
@@ -485,6 +549,15 @@ class Orchestrator:
         args = parts[1:]
         teacher_role = not pupil_id
         session = state.sessions.get(str(user))
+        if pupil_id and session is None and not command.startswith("/"):
+            latest = latest_submission(state, pupil_id)
+            if latest and latest.decision == "revise":
+                parent = state.jobs.get(latest.parent_id)
+                if parent and parent.published_to == pupil_id and parent.result:
+                    session = Session(
+                        step="submission", values={"parent": parent.id, "pupil": pupil_id}
+                    )
+                    state.sessions[str(user)] = session
         if command == "/cancel":
             state.sessions.pop(str(user), None)
             notice(
@@ -622,8 +695,7 @@ class Orchestrator:
             assignment, submitted = homework_status(state, pupil.id)
             title = assignment.request.topic_label or assignment.request.topic if assignment else ""
             status = (
-                f"Текущее ДЗ: {title or 'занятие по физике'}. "
-                + ("Отправлено на проверку." if submitted else "Ещё не отправлено на проверку.")
+                f"Текущее ДЗ: {title or 'занятие по физике'}. " + submission_status(submitted)
                 if assignment
                 else "Выданного домашнего задания пока нет."
             )
@@ -757,8 +829,8 @@ class Orchestrator:
                 notice(
                     state,
                     teacher,
-                    f"Журнал и краткий контекст ученика «{pupil.name}».",
-                    files=context_files(pupil),
+                    f"Краткий контекст и статусы тем ученика «{pupil.name}».",
+                    files=self._context_files(state, pupil),
                     buttons=(("К карточке ученика", f"/pupil {pupil.id}"),),
                 )
             elif command == "/summary":
@@ -783,14 +855,14 @@ class Orchestrator:
                     task_ids=sorted(ids),
                     tasks=[TaskCard(id=t.id, statement=t.statement) for t in cards],
                     student_id=pupil.id,
-                    student_context=pupil.compact,
+                    student_context=self._assessment_context(state, pupil),
                     recent_topics=last_lesson_topics(pupil.journal),
                 )
         elif command == "/status" and not args:
             outstanding: list[str] = []
             for pupil in state.students.values():
                 assignment, submitted = homework_status(state, pupil.id)
-                if assignment and not submitted:
+                if assignment and (not submitted or submitted.decision == "revise"):
                     title = assignment.request.topic_label or assignment.request.topic
                     outstanding.append(f"• {pupil.name} — {title or 'занятие по физике'}")
             notice(
@@ -862,21 +934,34 @@ class Orchestrator:
                 buttons=assignment_buttons(job) + (("Мои материалы", "/assignments"),),
                 delivery_job_id=job.id,
             )
-        elif command in ("/approve", "/correct", "/reject") and len(args) == 1:
+        elif (
+            command in ("/approve", "/all_correct", "/correct", "/reject", "/revise")
+            and len(args) == 1
+        ):
             job = state.jobs[args[0]]
             if job.action != AgentAction.CHECK_HOMEWORK or job.status != "ready" or not job.result:
                 raise ValueError("not review")
             if job.decision:
                 notice(state, teacher, "Результат этой проверки уже утверждён.")
                 return
-            if command == "/approve" and not job.result.is_stub:
-                self._decision(state, teacher, job, "approved", job.result.text)
+            if command == "/all_correct":
+                self._decision(state, teacher, job, "all_correct", "Все задачи решены верно.")
+            elif command in ("/approve", "/revise") and not job.result.is_stub:
+                self._decision(
+                    state,
+                    teacher,
+                    job,
+                    "revise" if command == "/revise" else "approved",
+                    job.result.text,
+                )
             else:
                 state.sessions[str(teacher)] = Session(
                     step="review_text",
                     values={
                         "job": job.id,
-                        "decision": "rejected" if command == "/reject" else "corrected",
+                        "decision": {"/reject": "rejected", "/revise": "revise"}.get(
+                            command, "corrected"
+                        ),
                     },
                 )
                 notice(
@@ -931,7 +1016,7 @@ class Orchestrator:
                 state,
                 teacher,
                 "Контекст сохранён.",
-                files=context_files(state.students[job.student_id]),
+                files=self._context_files(state, state.students[job.student_id]),
             )
         elif command in ("/result", "/retry") and len(args) == 1:
             self._result(state, teacher, state.jobs[args[0]], command)
@@ -953,7 +1038,18 @@ class Orchestrator:
     def _student(
         self, state: Workspace, user: int, pupil_id: str, command: str, args: list[str]
     ) -> None:
-        if command == "/assignments" or (command in ("/submit", "/hint", "/result") and not args):
+        if command == "/status" and not args:
+            assignment, attempt = homework_status(state, pupil_id)
+            notice(
+                state,
+                user,
+                f"{job_label(state, assignment)}. {submission_status(attempt)}"
+                if assignment
+                else "Выданного домашнего задания пока нет.",
+                buttons=assignment_buttons(assignment) if assignment else (),
+                transient=True,
+            )
+        elif command == "/assignments" or (command in ("/submit", "/hint", "/result") and not args):
             operation = "/result" if command == "/assignments" else command
             page = 0
             if command == "/assignments" and args:
@@ -995,7 +1091,8 @@ class Orchestrator:
                 notice(
                     state,
                     user,
-                    f"Твои материалы. {job_label(state, parent)}.",
+                    f"Твои материалы. {job_label(state, parent)}. "
+                    f"{submission_status(latest_submission(state, pupil_id, parent.id))}",
                     files=tuple(f for f in parent.result.files if f.audience == "student"),
                     buttons=assignment_buttons(parent) + (("Все материалы", "/assignments"),),
                 )
@@ -1069,7 +1166,8 @@ class Orchestrator:
         job.teacher_verdict = text
         parent = state.jobs.get(job.parent_id)
         if (
-            parent
+            decision != "revise"
+            and parent
             and parent.action == AgentAction.BUILD_LESSON
             and parent.published_to == pupil.id
             and parent.result
@@ -1096,11 +1194,24 @@ class Orchestrator:
             pupil.compact = "\n".join(compact)
         title = parent.request.topic_label or parent.request.topic if parent else ""
         work = f" «{title}»" if title else ""
+        revision = decision == "revise"
         notice(
             state,
             pupil.user_id,
-            f"Преподаватель проверил твою работу{work}.\n{text}",
-            buttons=(("Мои материалы", "/assignments"),),
+            (
+                f"Преподаватель вернул работу{work} на доработку.\n{text}"
+                if revision
+                else f"Преподаватель проверил твою работу{work}.\n{text}"
+            ),
+            buttons=(("Мои материалы", "/assignments"),)
+            + (
+                (
+                    ("Сдать повторно", f"/submit {parent.id}"),
+                    ("Открыть задание", f"/result {parent.id}"),
+                )
+                if parent and parent.published_to == pupil.id
+                else ()
+            ),
         )
         notice(
             state,
@@ -1513,7 +1624,7 @@ class Orchestrator:
                 if parent and parent.result
                 else ()
             )
-            enqueue(
+            job = enqueue(
                 state,
                 user,
                 action,
@@ -1540,11 +1651,12 @@ class Orchestrator:
             )
             del state.sessions[str(user)]
             if action == AgentAction.CHECK_HOMEWORK:
+                notice(state, teacher, f"{job_label(state, job)}. Работа поступила на проверку.")
                 notice(
                     state,
                     user,
                     "Работа принята на проверку.",
-                    buttons=(("Мои материалы", "/assignments"),),
+                    buttons=(("Статус", "/status"), ("Мои материалы", "/assignments")),
                     transient=True,
                 )
         elif session.step == "review_text":

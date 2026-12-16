@@ -141,11 +141,49 @@ def test_student_card_context_and_homework_status(classroom):
         assert "anna — Гидравлика" in latest().text
         await say("/done", user=10)
         await say("/pupil anna")
-        assert "Отправлено на проверку" in latest().text
+        assert "На проверке" in latest().text
         await say("/status")
         assert "Учеников с несданным текущим ДЗ нет" in latest().text
         await say("/history")
         assert any(command == f"/result {anna.id}" for _, command in latest().buttons)
+
+    asyncio.run(scenario())
+
+
+def test_returned_homework_accepts_another_attempt(classroom):
+    repo, say, _ = classroom
+
+    async def scenario():
+        async with repo.transaction(1) as unit:
+            lesson = enqueue(unit.state, 1, AgentAction.BUILD_LESSON, topic="1.1")
+            lesson.status, lesson.published_to, lesson.delivered_to_student = "ready", "anna", True
+            lesson.result = ToolResult(text="ДЗ", homework_ids=("id-0",))
+            first = enqueue(
+                unit.state,
+                10,
+                AgentAction.CHECK_HOMEWORK,
+                student_id="anna",
+                parent_id=lesson.id,
+            )
+            first.status, first.result = "ready", ToolResult(text="Допиши единицы измерения.")
+
+        await say(f"/revise {first.id}")
+        pupil_notes = [item for item in repo.read().outbox.values() if item.recipient == 10]
+        assert "Допиши единицы измерения." in pupil_notes[-1].text
+        assert dict(pupil_notes[-1].buttons)["Сдать повторно"] == f"/submit {lesson.id}"
+        await say("/status", user=10)
+        assert "На доработке" in list(repo.read().outbox.values())[-1].text
+        await say("", user=10, uploads=(Upload(kind="photo", file_id="new-photo"),))
+        await say("/done", user=10)
+        retry = list(repo.read().jobs.values())[-1]
+        assert retry.id != first.id and retry.parent_id == lesson.id
+        assert retry.status == "queued" and retry.request.uploads[0].file_id == "new-photo"
+        assert any(
+            "Работа поступила" in notice.text and notice.recipient == 1
+            for notice in repo.read().outbox.values()
+        )
+        await say("/status", user=10)
+        assert "На проверке" in list(repo.read().outbox.values())[-1].text
 
     asyncio.run(scenario())
 
@@ -355,7 +393,7 @@ def test_pending_assessment_cannot_reissue_cards_even_with_new_ids(classroom, tm
         assert not depleted.result.files
         assert "0" in depleted.result.text
         buttons = list(repo.read().outbox.values())[-1].buttons
-        assert ("Меню", "/help") in buttons
+        assert ("Меню", "/help") not in buttons
         assert not any(command.startswith(("/send", "/choose")) for _, command in buttons)
 
     asyncio.run(scenario())

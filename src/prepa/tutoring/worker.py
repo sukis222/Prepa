@@ -42,10 +42,12 @@ class Worker:
         teacher_ids: frozenset[int] | None = None,
         *,
         delete_message: Callable[[int, int], Awaitable[None]] | None = None,
+        edit_notice: Callable[[Notice, int], Awaitable[bool]] | None = None,
     ):
         self.repository, self.router, self.deliver = repository, router, deliver
         self.teacher_ids = teacher_ids
         self.delete_message = delete_message
+        self.edit_notice = edit_notice
 
     async def process(self, teacher: int) -> bool:
         if self.teacher_ids is not None and teacher not in self.teacher_ids:
@@ -99,6 +101,8 @@ class Worker:
                     uploads=job.request.uploads,
                     buttons=(
                         ("Одобрить", "/approve " + job.id),
+                        ("Всё решено верно", "/all_correct " + job.id),
+                        ("На доработку", "/revise " + job.id),
                         ("Исправить", "/correct " + job.id),
                         ("Отклонить и проверить самому", "/reject " + job.id),
                     ),
@@ -161,17 +165,30 @@ class Worker:
         if self.teacher_ids is not None and teacher not in self.teacher_ids:
             return False
         outgoing: Notice | None = None
+        previous_id: int | None = None
         async with self.repository.transaction(teacher) as unit:
             for message in sorted(unit.state.outbox.values(), key=lambda item: item.created_at):
                 if message.next_attempt <= time.time():
                     message.next_attempt = time.time() + 300
                     message.attempts += 1
                     outgoing = Notice.model_validate(message.model_dump())
+                    previous = unit.state.transient_messages.get(outgoing.recipient, [])
+                    if outgoing.transient and not (outgoing.files or outgoing.uploads) and previous:
+                        previous_id = previous[-1]
                     break
         if outgoing is None:
             return False
         try:
-            sent_ids = await self.deliver(outgoing)
+            edited = (
+                previous_id is not None
+                and self.edit_notice is not None
+                and await self.edit_notice(outgoing, previous_id)
+            )
+            sent_ids = (
+                (previous_id,)
+                if edited and previous_id is not None
+                else await self.deliver(outgoing)
+            )
         except Exception:
             # Do not log external exceptions containing user data or secrets.
             logger.warning("Telegram delivery failed; notice retained")
@@ -186,12 +203,19 @@ class Worker:
                 state = unit.state
                 delivered = state.outbox.pop(outgoing.id, None)
                 recipient = outgoing.recipient
-                if delivered and self.delete_message:
-                    obsolete = state.consumed_messages.pop(recipient, [])
+                if delivered and (self.delete_message or self.edit_notice):
+                    if self.delete_message:
+                        obsolete = state.consumed_messages.pop(recipient, [])
                     # Durable results can arrive while a different dialog still needs its prompt.
                     if delivered.transient or str(recipient) not in state.sessions:
-                        obsolete += state.transient_messages.pop(recipient, [])
-                    if delivered.transient and sent_ids:
+                        previous = state.transient_messages.pop(recipient, [])
+                        if self.delete_message and self.edit_notice is None:
+                            obsolete += previous
+                    if (
+                        delivered.transient
+                        and not (delivered.files or delivered.uploads)
+                        and sent_ids
+                    ):
                         state.transient_messages[recipient] = list(sent_ids)
                 job = state.jobs.get(delivered.delivery_job_id) if delivered else None
                 pupil = state.students.get(job.published_to) if job else None
