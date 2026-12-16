@@ -38,6 +38,11 @@ where = ["src"]
 testpaths = ["tests"]
 addopts = "--strict-markers"
 
+[tool.coverage.report]
+# coverage.py compares the total rounded to this precision with --cov-fail-under;
+# with the default 0, 94.5 % rounds up to 95 % and the gate silently passes.
+precision = 2
+
 [tool.ruff]
 target-version = "py312"
 line-length = 100
