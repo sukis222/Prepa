@@ -7,6 +7,7 @@ from itertools import cycle, zip_longest
 
 from prepa.schemas.tutoring import TaskCard, ToolRequest, ToolResult
 from prepa.tutoring.catalog import BankDocuments, Card, LocalCatalog
+from prepa.tutoring.homework import HOMEWORK_PRACTICE
 
 _STATUS = re.compile(
     r"(пройдено|пройденные темы|разобрали|изучено|не пройдено|в процессе)\s*:\s*(.+)", re.I
@@ -18,11 +19,13 @@ _PROFILE_ROW = re.compile(
 
 def last_lesson_topics(journal: list[str]) -> str:
     """Read only the explicitly labelled header of the most recently confirmed note."""
-    if journal:
-        lines = journal[-1].splitlines()
-        if len(lines) > 1:
-            if match := re.fullmatch(r"Темы занятия:\s*(.+)", lines[1], re.I):
-                return match[1] if len(match[1]) <= 6000 else ""
+    for entry in reversed(journal):
+        header, _, body = entry.partition("\n")
+        if header.startswith(("Контекст · ", "Проверка ДЗ · ")):
+            continue
+        if match := re.fullmatch(r"Темы занятия:\s*(.{1,6000})", body.partition("\n")[0], re.I):
+            return match[1]
+        break
     return ""
 
 
@@ -31,6 +34,7 @@ def _topic_groups(
 ) -> tuple[dict[str, str], set[str]]:
     requested: list[tuple[str, bool]] = []
     confirmed_lines: list[str] = []
+    practiced: list[str] = []
     for line in context.splitlines():
         if match := _STATUS.fullmatch(line.strip()):
             covered = match[1].casefold() not in ("не пройдено", "в процессе")
@@ -39,7 +43,9 @@ def _topic_groups(
                 confirmed_lines.append(match[2])
         elif match := _PROFILE_ROW.fullmatch(line.strip()):
             requested.append((match[1], match[2].casefold() == "пройдено"))
-    if not any(covered for _, covered in requested):
+        elif line.startswith(HOMEWORK_PRACTICE):
+            practiced.append(line.removeprefix(HOMEWORK_PRACTICE).strip())
+    if not practiced and not any(covered for _, covered in requested):
         return {}, set()
 
     names: dict[str, set[str]] = {}
@@ -68,6 +74,12 @@ def _topic_groups(
                     yield next(iter(matches))
 
     status = {code: covered for entry, covered in requested for code in resolve(entry)}
+    for code in practiced:
+        if code in codes and not any(
+            not covered and (code == other or code.startswith(other + "."))
+            for other, covered in status.items()
+        ):
+            status.setdefault(code, True)
     # A broad topic would expand into an explicitly excluded subtopic.
     excluded = [code for code, covered in status.items() if not covered]
     topics = {

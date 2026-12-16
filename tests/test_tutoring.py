@@ -132,6 +132,7 @@ def test_full_teacher_student_flow_survives_reconstruction(tmp_path):
             await say(user, dict(latest(user).buttons)[label])
 
         await say(1, "/start")
+        await press(1, "Ученики")
         await press(1, "Добавить ученика")
         await say(1, "Андрей")
         await say(1, "@andrey_test")
@@ -163,12 +164,9 @@ def test_full_teacher_student_flow_survives_reconstruction(tmp_path):
         assert not set(lesson.result.lesson_ids) & set(lesson.result.homework_ids)
         await press(1, "Выдать ученику")
         await press(1, "Андрей")
-        queued = latest(1)
-        assert "Андрей" in queued.text and "в очередь" in queued.text
-        assert job_id not in queued.text and pupil.id not in queued.text
-        assert "Составить занятие" in dict(queued.buttons)
+        assert latest(1).text == "Кому выдать материалы?"
         assert not repo.read().jobs[job_id].delivered_to_student
-        student_notice = list(repo.read().outbox.values())[-2]
+        student_notice = list(repo.read().outbox.values())[-1]
         assert student_notice.recipient == 10
         assert job_id not in student_notice.text and pupil.id not in student_notice.text
         assert all(f.audience == "student" for f in student_notice.files)
@@ -206,13 +204,14 @@ def test_full_teacher_student_flow_survives_reconstruction(tmp_path):
         await say(1, "Преподаватель: сегодня изучали давление.")
         summary_id = list(repo.read().jobs)[-1]
         await worker.process(1)
-        assert repo.read().students[pupil.id].journal == []
+        assert repo.read().students[pupil.id].journal[0].startswith("Проверка ДЗ")
         await say(1, "/summary_text " + summary_id)
         await say(1, "Изучали давление. Решили две задачи. Ошибка в единицах.")
         await say(1, "Давление: в процессе; требуется повторить единицы.")
         await say(1, "/confirm_summary " + summary_id)
         await say(1, "/confirm_summary " + summary_id)
-        assert len(repo.read().students[pupil.id].journal) == 1
+        assert len(repo.read().students[pupil.id].journal) == 2
+        assert repo.read().students[pupil.id].journal[-1].startswith("Занятие 1")
         await say(1, "/context " + pupil.id)
         exports = list(repo.read().outbox.values())[-1].files
         assert len(exports) == 2

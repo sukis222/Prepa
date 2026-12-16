@@ -8,11 +8,12 @@ from unittest.mock import AsyncMock
 import pytest
 from test_tutoring import MemoryRepository, local_bank
 
+from prepa.agents.orchestrator.router import AgentAction
 from prepa.documents.delivery import Attachment
-from prepa.schemas.tutoring import Upload
+from prepa.schemas.tutoring import ToolResult, Upload
 from prepa.tutoring.assessment import AssessmentBuilder
 from prepa.tutoring.catalog import BankDocuments, LessonBuilder, LocalCatalog
-from prepa.tutoring.orchestrator import Orchestrator
+from prepa.tutoring.orchestrator import Orchestrator, enqueue
 from prepa.tutoring.state import Pupil, Workspace
 from prepa.tutoring.summary import TutorSummarizer
 from prepa.tutoring.tools import build_router
@@ -92,6 +93,63 @@ def test_topic_buttons_fill_existing_lesson_dialog(classroom, tmp_path):
     asyncio.run(scenario())
 
 
+def test_student_card_context_and_homework_status(classroom):
+    repo, say, _ = classroom
+
+    async def scenario():
+        def latest():
+            return list(repo.read().outbox.values())[-1]
+
+        await say("/help")
+        assert [label for label, _ in latest().buttons] == [
+            "Составить занятие",
+            "Проверочные",
+            "Отправить транскрибацию",
+            "Ученики",
+            "Статус",
+            "История",
+        ]
+        await say("/students")
+        assert dict(latest().buttons)["Добавить ученика"] == "/student"
+        await say(dict(latest().buttons)["anna"])
+        assert "Выданного домашнего задания пока нет" in latest().text
+        add = dict(latest().buttons)["Добавить контекст"]
+        await say(add, user=20)
+        assert not repo.read().sessions
+        await say(add)
+        await say("Пройдено: 1.1")
+        assert repo.read().students["anna"].compact == "Пройдено: 1.1"
+        assert repo.read().students["boris"].compact == ""
+        await say(dict(latest().buttons)["Посмотреть контекст"])
+        assert len(latest().files) == 2 and not latest().transient
+
+        async with repo.transaction(1) as unit:
+            anna = enqueue(unit.state, 1, AgentAction.BUILD_LESSON, topic="Гидравлика")
+            boris = enqueue(unit.state, 1, AgentAction.BUILD_LESSON, topic="Механика")
+            for lesson, pupil in ((anna, "anna"), (boris, "boris")):
+                lesson.result = ToolResult(text="Готово", homework_ids=("id-0",))
+                lesson.status, lesson.published_to = "ready", pupil
+            anna.delivered_to_student = True
+
+        await say("/status")
+        assert "anna — Гидравлика" in latest().text and "boris" not in latest().text
+        await say("/pupil anna")
+        assert "Ещё не отправлено на проверку" in latest().text
+        await say(f"/submit {anna.id}", user=10)
+        await say("Решение", user=10)
+        await say("/status")
+        assert "anna — Гидравлика" in latest().text
+        await say("/done", user=10)
+        await say("/pupil anna")
+        assert "Отправлено на проверку" in latest().text
+        await say("/status")
+        assert "Учеников с несданным текущим ДЗ нет" in latest().text
+        await say("/history")
+        assert any(command == f"/result {anna.id}" for _, command in latest().buttons)
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize("from_button", [False, True])
 def test_transcript_file_waits_for_explicit_pupil_choice(classroom, from_button):
     repo, say, _ = classroom
@@ -100,7 +158,7 @@ def test_transcript_file_waits_for_explicit_pupil_choice(classroom, from_button)
         if from_button:
             await say("/help")
             menu = dict(list(repo.read().outbox.values())[-1].buttons)
-            await say(menu["Отправить расшифровку"])
+            await say(menu["Отправить транскрибацию"])
             assert repo.read().sessions["1"].step == "summary_upload"
             await say("", uploads=(Upload(kind="document", file_id="wrong", name="lesson.pdf"),))
             assert repo.read().sessions["1"].step == "summary_upload"
@@ -155,6 +213,50 @@ def test_role_labelled_transcript_skips_router_and_enriches_only_chosen_pupil(cl
         assert len(saved["boris"].journal) == 1
         assert saved["boris"].compact == note.result.compact
         assert saved["anna"].journal == [] and saved["anna"].compact == ""
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("with_summary", [False, True])
+def test_confirmed_homework_enriches_only_the_assigned_pupil(classroom, with_summary):
+    repo, say, draft = classroom
+
+    async def scenario():
+        async with repo.transaction(1) as unit:
+            lesson = enqueue(unit.state, 1, AgentAction.BUILD_LESSON, topic="1.1")
+            lesson.status, lesson.published_to = "ready", "anna"
+            lesson.result = ToolResult(text="Занятие", homework_ids=("id-0",))
+        if with_summary:
+            note = await draft(
+                "/summary anna", "Учитель: Разобрали 1.1.\nУченик: Я разделила силу на площадь."
+            )
+            assert note.parent_id == lesson.id
+            await say("/confirm_summary " + note.id)
+        await say(f"/submit {lesson.id}", user=10)
+        await say("Сила делится на площадь.", user=10)
+        await say("/done", user=10)
+        async with repo.transaction(1) as unit:
+            submission = next(
+                job for job in unit.state.jobs.values() if job.action == AgentAction.CHECK_HOMEWORK
+            )
+            submission.status = "ready"
+            submission.result = ToolResult(
+                text="Задача решена верно.", compact="Отработано в ДЗ: 1.1", task_ids=("id-0",)
+            )
+        await say("/approve " + submission.id)
+        await say("/approve " + submission.id)
+        state = repo.read()
+        assert state.jobs[submission.id].teacher_verdict == "Задача решена верно."
+        assert len(state.students["anna"].journal) == 1
+        if with_summary:
+            assert state.students["anna"].compact == "Пройдено: 1.1"
+        else:
+            assert "Задача решена верно." in state.students["anna"].journal[0]
+            assert state.students["anna"].compact == "Отработано в ДЗ: 1.1"
+        assert state.students["boris"].journal == []
+        assert state.students["boris"].compact == ""
+        assessment = await draft("/assessment anna 1")
+        assert assessment.result.lesson_ids and "id-0" not in assessment.result.lesson_ids
 
     asyncio.run(scenario())
 

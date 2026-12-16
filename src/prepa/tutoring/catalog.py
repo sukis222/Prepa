@@ -3,13 +3,29 @@
 import asyncio
 import base64
 import hashlib
+import random
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from itertools import zip_longest
 from pathlib import Path
-from typing import Protocol
+from typing import Literal, Protocol
 
 from prepa.documents.latex import LatexDocuments, escape_text
 from prepa.schemas.tutoring import StoredFile, TaskCard, ToolRequest, ToolResult
+
+ExamPart = Literal[1, 2]
+EXAM_PART_TITLES: dict[ExamPart, str] = {1: "Первая часть ЕГЭ", 2: "Вторая часть ЕГЭ"}
+
+
+def full_exam_part(topic: str) -> ExamPart | None:
+    topic = topic.strip().casefold()
+    return next(
+        (part for part, title in EXAM_PART_TITLES.items() if topic == title.casefold()), None
+    )
+
+
+def exam_numbers(part: ExamPart) -> range:
+    return range(1, 21) if part == 1 else range(21, 27)
 
 
 @dataclass(frozen=True)
@@ -19,6 +35,7 @@ class Card:
     solution: str
     directory: Path
     intro: str = ""
+    exam_number: int | None = None
 
 
 def group(text: str, start: int) -> tuple[str, int]:
@@ -72,7 +89,7 @@ class LocalCatalog:
                     result.append((prefix or re.sub(r"\[([^]]+)\]\([^)]*\)", r"\1", line), path))
         return result
 
-    def candidates(self, query: str) -> tuple[Card, ...]:
+    def candidates(self, query: str, exam_part: int | None = None) -> tuple[Card, ...]:
         query = query.casefold().strip()
         aliases = {
             "гидравлика": "давлен",
@@ -84,7 +101,22 @@ class LocalCatalog:
         words = re.findall(r"[а-яёa-z0-9.]+", aliases.get(query, query))
         entries = self.topics()
         exam = re.fullmatch(r"(?:егэ|задание|№)\s*(\d{1,2})", query)
-        if exam:
+        if exam_part is not None:
+            paths = []
+            for title, path in entries:
+                number = re.fullmatch(r"task-(\d{2})", path.stem)
+                if path.parent.name != "fipi-physics" or not number:
+                    continue
+                index = int(number[1])
+                if (1 if index <= 20 else 2) != exam_part:
+                    continue
+                if (
+                    (exam and index == int(exam[1]))
+                    or query == "егэ"
+                    or (not exam and all(word in title.casefold() for word in words))
+                ):
+                    paths.append(path)
+        elif exam:
             target = self.root / "output/fipi-physics" / f"task-{int(exam[1]):02}.tex"
             paths = [path for _, path in entries if path == target]
         elif re.fullmatch(r"\d+(?:\.\d+)+", query):
@@ -105,6 +137,36 @@ class LocalCatalog:
             ]
         if not paths:
             raise ValueError("Тема не найдена в ручном каталоге. /topics — доступные темы и коды.")
+        return self._read_cards(paths)
+
+    def exam_variant(self, part: ExamPart, request_id: str) -> tuple[Card, ...]:
+        paths = {path for _, path in self.topics()}
+        rng = random.Random(request_id)
+        selected: list[Card] = []
+        ids: set[str] = set()
+        statements: set[str] = set()
+        missing: list[int] = []
+        for number in exam_numbers(part):
+            path = self.root / "output" / "fipi-physics" / f"task-{number:02}.tex"
+            cards = list(self._read_cards([path])) if path in paths else []
+            rng.shuffle(cards)
+            for card in cards:
+                statement = " ".join(card.statement.split())
+                if card.id in ids or statement in statements:
+                    continue
+                selected.append(replace(card, exam_number=number))
+                ids.add(card.id)
+                statements.add(statement)
+                break
+            else:
+                missing.append(number)
+        if missing:
+            numbers = ", ".join(map(str, missing))
+            raise ValueError(f"В ручной базе нет доступных задач ЕГЭ для номеров {numbers}.")
+        return tuple(selected)
+
+    @staticmethod
+    def _read_cards(paths: list[Path]) -> tuple[Card, ...]:
         cards: dict[str, Card] = {}
         hashes: set[str] = set()
         for path in dict.fromkeys(paths):
@@ -120,6 +182,31 @@ class LocalCatalog:
                     cards[identifier] = Card(identifier, statement, solution, path.parent, intro)
                     hashes.add(digest)
         return tuple(cards.values())
+
+    def lesson_candidates(self, topic: str, exam_part: int | None) -> tuple[Card, ...]:
+        queries = tuple(dict.fromkeys(value.strip() for value in topic.split(";") if value.strip()))
+        if not queries:
+            raise ValueError("Укажите тему или часть ЕГЭ.")
+        groups = []
+        for query in queries:
+            try:
+                cards = self.candidates(query, exam_part)
+            except ValueError:
+                raise ValueError(f"В выбранном разделе банка не найдена тема «{query}».") from None
+            groups.append(cards)
+        selected: list[Card] = []
+        ids: set[str] = set()
+        statements: set[str] = set()
+        for group in zip_longest(*groups):
+            for card in group:
+                if card is None:
+                    continue
+                statement = " ".join(card.statement.split())
+                if card.id not in ids and statement not in statements:
+                    selected.append(card)
+                    ids.add(card.id)
+                    statements.add(statement)
+        return tuple(selected)
 
 
 class Renderer(Protocol):
@@ -212,10 +299,13 @@ class BankDocuments(LatexDocuments):
                 if number == len(lesson) + 1:
                     body.append(r"\section*{Домашнее задание}")
                 displayed = number - len(lesson) if number > len(lesson) else number
+                exam_label = f" (ЕГЭ №{card.exam_number})" if card.exam_number is not None else ""
                 body.append(
                     r"\par\medskip\noindent\textbf{"
                     + str(displayed)
-                    + ".} "
+                    + ".}"
+                    + exam_label
+                    + " "
                     + self.relocate(card.statement, card.directory)
                 )
                 if answers:
@@ -246,7 +336,15 @@ class LessonBuilder:
     async def __call__(self, request: ToolRequest) -> ToolResult:
         if request.student_context:
             raise ValueError("Составление занятия не принимает контекст ученика")
-        candidates = await asyncio.to_thread(self.catalog.candidates, request.topic)
+        part = full_exam_part(request.topic)
+        if part is not None:
+            if request.exam_part not in (None, part):
+                raise ValueError("Указаны разные части ЕГЭ.")
+            lesson = await asyncio.to_thread(self.catalog.exam_variant, part, request.request_id)
+            return await self._render(request, lesson, ())
+        candidates = await asyncio.to_thread(
+            self.catalog.lesson_candidates, request.topic, request.exam_part
+        )
         count = request.lesson_count + request.homework_count
         if len(candidates) < count:
             raise ValueError(
@@ -255,6 +353,11 @@ class LessonBuilder:
             )
         lesson = candidates[: request.lesson_count]
         homework = candidates[request.lesson_count : count]
+        return await self._render(request, lesson, homework)
+
+    async def _render(
+        self, request: ToolRequest, lesson: tuple[Card, ...], homework: tuple[Card, ...]
+    ) -> ToolResult:
         files = await self.renderer.render(request.request_id, request.topic, lesson, homework)
         return ToolResult(
             text=f"Занятие: {len(lesson)} задач. ДЗ: {len(homework)} задач. "

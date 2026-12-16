@@ -14,7 +14,13 @@ def test_real_catalog_has_section_and_ege_navigation():
     assert ("Механика", "/topics 1 0") in sections
     assert ("Электродинамика", "/topics 3 0") in sections
     assert ("Задания ЕГЭ", "/topics ege 0") in sections
-    assert len(sections) == 9
+    assert len(sections) == 11
+    assert sections[-2:] == (
+        ("Первая часть ЕГЭ", "/topic_select ege-full-1"),
+        ("Вторая часть ЕГЭ", "/topic_select ege-full-2"),
+    )
+    assert menu.selection("ege-full-1") == "Первая часть ЕГЭ"
+    assert menu.selection("ege-full-2") == "Вторая часть ЕГЭ"
 
     text, subtopics = menu.view("3.9")
     assert "Электродинамика → Закон Ома" in text
@@ -63,3 +69,18 @@ def test_topic_navigation_paginates_and_marks_missing_or_unlinked_tasks(tmp_path
         menu.view("1", 2)
     with pytest.raises(KeyError):
         menu.view("unknown")
+
+
+def test_incomplete_exam_part_keeps_individual_number_available(tmp_path):
+    catalog = LocalCatalog(tmp_path)
+    catalog.index.parent.mkdir()
+    directory = catalog.root / "output" / "fipi-physics"
+    directory.mkdir(parents=True)
+    (directory / "task-21.tex").touch()
+    catalog.index.write_text(
+        "| 21 | [Качественные задачи](../output/fipi-physics/task-21.tex) |\n", encoding="utf-8"
+    )
+    menu = TopicMenu.from_catalog(catalog)
+
+    assert menu.view()[1] == (("Задания ЕГЭ", "/topics ege 0"),)
+    assert menu.selection("ege-21") == "ЕГЭ 21"

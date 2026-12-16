@@ -27,7 +27,7 @@ from prepa.schemas.tutoring import ToolRequest, ToolResult, Upload
 from prepa.tutoring.assessment import AssessmentBuilder
 from prepa.tutoring.catalog import BankDocuments, LessonBuilder, LocalCatalog
 from prepa.tutoring.hints import HintTool
-from prepa.tutoring.homework import HomeworkTool, exam_lines
+from prepa.tutoring.homework import HomeworkTool, exam_lines, homework_topics
 from prepa.tutoring.orchestrator import Orchestrator
 from prepa.tutoring.repository import PostgresWorkflow
 from prepa.tutoring.state import Notice
@@ -39,7 +39,7 @@ from prepa.tutoring.worker import Worker
 logger = logging.getLogger(__name__)
 
 
-async def deliver(bot: Bot, item: Notice) -> None:
+async def deliver(bot: Bot, item: Notice) -> tuple[int, ...]:
     keyboard = (
         InlineKeyboardMarkup(
             inline_keyboard=[
@@ -50,12 +50,15 @@ async def deliver(bot: Bot, item: Notice) -> None:
         if item.buttons
         else None
     )
+    transient_ids = []
     for offset in range(0, len(item.text), 2000):
-        await bot.send_message(
+        message = await bot.send_message(
             item.recipient,
             item.text[offset : offset + 2000],
             reply_markup=keyboard if offset + 2000 >= len(item.text) else None,
         )
+        if item.transient:
+            transient_ids.append(message.message_id)
     for file in item.files:
         await bot.send_document(
             item.recipient,
@@ -72,6 +75,12 @@ async def deliver(bot: Bot, item: Notice) -> None:
             await bot.send_voice(item.recipient, upload.file_id)
         else:
             await bot.send_document(item.recipient, upload.file_id)
+    return tuple(transient_ids)
+
+
+async def delete_message(bot: Bot, chat_id: int, message_id: int) -> None:
+    with suppress(TelegramAPIError):
+        await bot.delete_message(chat_id, message_id)
 
 
 def create_router(service: Orchestrator) -> Router:
@@ -190,9 +199,16 @@ async def run(settings: Settings) -> None:
     catalog = LocalCatalog(root)
     topics = await asyncio.to_thread(TopicMenu.from_catalog, catalog)
     repository = PostgresWorkflow(settings.database_url)
-    classify_intent = os.environ.get("TUTORING_ROUTER") == "llm"
+    router_mode = os.environ.get("TUTORING_ROUTER", "auto")
     async with Bot(settings.token) as bot, ModelRegistry() as models:
-        llm = models.get(Role.TUTORING_ROUTER) if classify_intent else None
+        llm = None
+        if router_mode in ("auto", "llm"):
+            try:
+                llm = models.get(Role.TUTORING_ROUTER)
+            except ValueError:
+                if router_mode == "llm":
+                    raise
+                logger.info("Tutoring router model is unavailable; using bot commands")
         summary_llm = models.get(Role.TUTORING_SUMMARY)
         account = await bot.get_me()
         service = Orchestrator(
@@ -214,6 +230,7 @@ async def run(settings: Settings) -> None:
             HomeworkChecker(checker_llm) if checker_llm else None,
             lambda upload: fetch_upload(bot, upload),
             await asyncio.to_thread(exam_lines, root),
+            await asyncio.to_thread(homework_topics, catalog) if checker_llm else None,
         )
         hint_llm = models.get(Role.HINT)
         coach = HintTool(HintCoach(hint_llm) if hint_llm else None, positive("HINT_TASK_LIMIT", 3))
@@ -224,7 +241,13 @@ async def run(settings: Settings) -> None:
             examiner=AssessmentBuilder(catalog, documents),
             summarizer=summary_job,
         )
-        worker = Worker(repository, tools, lambda item: deliver(bot, item), settings.teacher_ids)
+        worker = Worker(
+            repository,
+            tools,
+            lambda item: deliver(bot, item),
+            settings.teacher_ids,
+            delete_message=lambda chat_id, message_id: delete_message(bot, chat_id, message_id),
+        )
         dispatcher = Dispatcher()
         dispatcher.include_router(create_router(service))
         jobs, outbox = (

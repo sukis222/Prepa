@@ -45,6 +45,7 @@ class Job(Record):
     approved: bool = False
     published_to: str = ""
     delivered_to_student: bool = False
+    delivered_at: float = 0
     decision: str = ""
     teacher_verdict: str = ""
     context_revision: int = 0
@@ -59,6 +60,7 @@ class Notice(Record):
     uploads: tuple[Upload, ...] = ()
     buttons: tuple[tuple[str, str], ...] = ()
     delivery_job_id: str = ""
+    transient: bool = False
     attempts: int = 0
     next_attempt: float = 0
 
@@ -69,3 +71,5 @@ class Workspace(Record):
     jobs: dict[str, Job] = Field(default_factory=dict)
     outbox: dict[str, Notice] = Field(default_factory=dict)
     processed: list[str] = Field(default_factory=list)
+    transient_messages: dict[int, list[int]] = Field(default_factory=dict)
+    consumed_messages: dict[int, list[int]] = Field(default_factory=dict)

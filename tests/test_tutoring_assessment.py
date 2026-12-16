@@ -8,8 +8,10 @@ import pytest
 
 from prepa.documents.delivery import Attachment
 from prepa.schemas.tutoring import TaskCard, ToolRequest
-from prepa.tutoring.assessment import AssessmentBuilder
+from prepa.tutoring.assessment import AssessmentBuilder, last_lesson_topics
 from prepa.tutoring.catalog import BankDocuments, LocalCatalog
+from prepa.tutoring.homework import homework_topics
+from prepa.tutoring.state import Workspace
 
 
 @pytest.fixture
@@ -82,6 +84,33 @@ def test_overlapping_topics_do_not_duplicate_a_card(assessment):
     assert result.lesson_ids == ("a", "duplicate", "e", "c")
     shortage = run(builder, "Пройдено: Закон Ома\nРазобрали: Закон Архимеда", count=5)
     assert not shortage.files and "доступно 4" in shortage.text
+
+
+def test_practiced_homework_topics_respect_explicit_profile_status(assessment):
+    builder, _ = assessment
+    result = run(builder, "Отработано в ДЗ: 1.2\nНе пройдено: 1.2\nОтработано в ДЗ: 1.1")
+    assert result.lesson_ids == ("a", "b")
+    assert homework_topics(builder.catalog)["e"] == ("1.2",)
+
+
+def test_demo_tutoring_profiles_can_build_assessments():
+    root = Path(__file__).resolve().parents[1]
+    workspace = Workspace.model_validate_json(
+        (root / "data/demo/tutoring-students.json").read_text(encoding="utf-8")
+    )
+    builder = AssessmentBuilder(LocalCatalog(root), AsyncMock())
+    assert len(workspace.students) == 3
+    for pupil in workspace.students.values():
+        assert pupil.user_id is None
+        _, cards = builder._select(
+            ToolRequest(
+                request_id=pupil.id,
+                lesson_count=3,
+                student_context=pupil.compact,
+                recent_topics=last_lesson_topics(pupil.journal),
+            )
+        )
+        assert len(cards) == 3
 
 
 @pytest.mark.parametrize(

@@ -10,6 +10,7 @@ from prepa.agents.runtime import AgentResponseError
 from prepa.llm import LLMError
 from prepa.llm.images import MAX_IMAGE_BYTES, MAX_IMAGES
 from prepa.schemas.tutoring import ToolRequest, ToolResult, Upload
+from prepa.tutoring.catalog import LocalCatalog
 
 Fetch = Callable[[Upload], Awaitable[bytes | None]]
 
@@ -17,6 +18,7 @@ MANUAL = (
     "Автопроверка недоступна: работа получена, оценка не выставлена. "
     "Преподаватель должен ввести собственный результат проверки."
 )
+HOMEWORK_PRACTICE = "Отработано в ДЗ:"
 
 
 def image_type(data: bytes) -> ImageType | None:
@@ -41,16 +43,34 @@ def exam_lines(root: Path) -> dict[str, int]:
     return lines
 
 
+def homework_topics(catalog: LocalCatalog) -> dict[str, tuple[str, ...]]:
+    """Map card IDs to the topic codes explicitly listed in the local catalogue."""
+    topics: dict[str, list[str]] = {}
+    for title, path in catalog.topics():
+        if path.parent.name != "topics":
+            continue
+        code = title.partition(" ")[0]
+        if not re.fullmatch(r"[0-9]+(?:\.[0-9]+)+", code):
+            continue
+        for identifier in re.findall(
+            r"(?m)^\s*\\BankTask\s*\{([^{}]+)\}", path.read_text(encoding="utf-8")
+        ):
+            topics.setdefault(identifier, []).append(code)
+    return {identifier: tuple(dict.fromkeys(codes)) for identifier, codes in topics.items()}
+
+
 class HomeworkTool:
     def __init__(
         self,
         checker: HomeworkChecker | None,
         fetch: Fetch,
         lines: Mapping[str, int] | None = None,
+        topics: Mapping[str, tuple[str, ...]] | None = None,
     ) -> None:
         self.checker = checker
         self.fetch = fetch
         self.lines = dict(lines or {})
+        self.topics = dict(topics or {})
 
     async def images(self, uploads: tuple[Upload, ...]) -> tuple[list[ImageInput], int]:
         images: list[ImageInput] = []
@@ -90,4 +110,13 @@ class HomeworkTool:
             if skipped
             else ""
         )
-        return ToolResult(text=feedback(check, limit=4000 - len(note)) + note)
+        solved = tuple(task.task_id for task in check.tasks if task.verdict == "correct")
+        topics = dict.fromkeys(code for task_id in solved for code in self.topics.get(task_id, ()))
+        compact = "\n".join(f"{HOMEWORK_PRACTICE} {code}" for code in topics)
+        if len(compact) > 6000:
+            compact = compact[:6001].rsplit("\n", 1)[0]
+        return ToolResult(
+            text=feedback(check, limit=4000 - len(note)) + note,
+            task_ids=solved,
+            compact=compact,
+        )

@@ -38,11 +38,14 @@ class Worker:
         self,
         repository: Repository,
         router: AgentRouter[ToolRequest, ToolResult],
-        deliver: Callable[[Notice], Awaitable[None]],
+        deliver: Callable[[Notice], Awaitable[tuple[int, ...] | None]],
         teacher_ids: frozenset[int] | None = None,
+        *,
+        delete_message: Callable[[int, int], Awaitable[None]] | None = None,
     ):
         self.repository, self.router, self.deliver = repository, router, deliver
         self.teacher_ids = teacher_ids
+        self.delete_message = delete_message
 
     async def process(self, teacher: int) -> bool:
         if self.teacher_ids is not None and teacher not in self.teacher_ids:
@@ -99,14 +102,6 @@ class Worker:
                         ("Исправить", "/correct " + job.id),
                         ("Отклонить и проверить самому", "/reject " + job.id),
                     ),
-                )
-                notice(
-                    unit.state,
-                    job.actor_id,
-                    "Работа передана преподавателю. Итог придёт после его подтверждения.",
-                    buttons=(("Открыть задание", "/result " + job.parent_id),)
-                    if job.parent_id
-                    else (),
                 )
             elif job.action == AgentAction.GIVE_HINT:
                 notice(
@@ -176,7 +171,7 @@ class Worker:
         if outgoing is None:
             return False
         try:
-            await self.deliver(outgoing)
+            sent_ids = await self.deliver(outgoing)
         except Exception:
             # Do not log external exceptions containing user data or secrets.
             logger.warning("Telegram delivery failed; notice retained")
@@ -186,19 +181,33 @@ class Worker:
                         3600, 2 ** min(outgoing.attempts, 11)
                     )
         else:
+            obsolete: list[int] = []
             async with self.repository.transaction(teacher) as unit:
                 state = unit.state
                 delivered = state.outbox.pop(outgoing.id, None)
+                recipient = outgoing.recipient
+                if delivered and self.delete_message:
+                    obsolete = state.consumed_messages.pop(recipient, [])
+                    # Durable results can arrive while a different dialog still needs its prompt.
+                    if delivered.transient or str(recipient) not in state.sessions:
+                        obsolete += state.transient_messages.pop(recipient, [])
+                    if delivered.transient and sent_ids:
+                        state.transient_messages[recipient] = list(sent_ids)
                 job = state.jobs.get(delivered.delivery_job_id) if delivered else None
                 pupil = state.students.get(job.published_to) if job else None
                 if job and pupil:
                     job.delivered_to_student = True
+                    job.delivered_at = time.time()
                     notice(
                         state,
                         teacher,
                         f"Материалы отправлены ученику «{pupil.name}».",
                         buttons=(("Открыть материалы", "/result " + job.id),),
+                        transient=True,
                     )
+            if self.delete_message:
+                for message_id in obsolete:
+                    await self.delete_message(outgoing.recipient, message_id)
         return True
 
     async def run_jobs(self) -> None:

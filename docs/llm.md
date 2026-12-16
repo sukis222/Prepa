@@ -24,7 +24,7 @@ async with ModelRegistry() as models:
 | Роль | Где используется | Выбор провайдера | Модель |
 |---|---|---|---|
 | `preparation` | Старый бот: разбор запроса, отбор задач, теория, задания, проверка, итог урока | `LLM_PROVIDER`: `openrouter` (по умолчанию), `ollama`, `auto`, `openai` | `OPENROUTER_MODEL` / `OLLAMA_MODEL`; для `openai` — `LLM_MODEL` |
-| `tutoring_router` | Новый бот: разбор свободного текста при `TUTORING_ROUTER=llm` | `TUTORING_ROUTER_PROVIDER`: `openrouter` (по умолчанию), `openai`, `ollama` | пусто — общая бесплатная `OPENROUTER_MODEL`; иначе `TUTORING_ROUTER_MODEL` |
+| `tutoring_router` | Разбор свободного текста и уточнений для занятия. `TUTORING_ROUTER=auto` подключает доступную модель, `llm` требует модель, `commands` оставляет команды и кнопки. | `TUTORING_ROUTER_PROVIDER`: `openrouter` (по умолчанию), `openai`, `ollama` | пусто — общая бесплатная `OPENROUTER_MODEL`; иначе `TUTORING_ROUTER_MODEL` |
 | `tutoring_summary` | Новый бот: выбор цитат для итога занятия | `TUTORING_SUMMARIZER`: `local` (без модели), `openrouter`, `openai`, `ollama` | `TUTORING_SUMMARIZER_MODEL` |
 | `homework_check` | Проверка ДЗ по фото | `HOMEWORK_CHECK_PROVIDER`: `openai` (по умолчанию), `openrouter`, `ollama` | `HOMEWORK_CHECK_MODEL`, пусто — выключено |
 | `hint` | Наводка ученику по задаче ДЗ (`/hint`) | `HINT_PROVIDER`: `openai` (по умолчанию), `openrouter`, `ollama` | `HINT_MODEL`, пусто — общая наводка |

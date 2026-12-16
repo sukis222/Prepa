@@ -8,13 +8,16 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from aiogram.types import Chat, Message
+from test_tutoring import MemoryRepository
 
 from prepa.agents.orchestrator.router import AgentAction
 from prepa.llm import roles
 from prepa.schemas.tutoring import StoredFile, ToolRequest, Upload
 from prepa.tutoring import telegram
+from prepa.tutoring.orchestrator import Orchestrator, notice
 from prepa.tutoring.repository import PostgresWorkflow
-from prepa.tutoring.state import Notice
+from prepa.tutoring.state import Notice, Session
+from prepa.tutoring.worker import Worker
 
 
 def message(**changes):
@@ -107,6 +110,44 @@ def test_delivery_projects_media_and_keyboard():
     asyncio.run(telegram.deliver(bot, Notice(id="b", recipient=1, text="simple")))
 
 
+def test_chat_cleanup_survives_worker_restart_and_preserves_results():
+    async def scenario():
+        repo = MemoryRepository()
+        service = Orchestrator(repo, frozenset({1}), "test_bot", "topics")
+        deliver = AsyncMock(side_effect=[(101,), (), (102,), ()])
+        delete = AsyncMock()
+        worker = Worker(repo, AsyncMock(), deliver, delete_message=delete)
+
+        await service.handle(1, "/student", event_id="message:1:10")
+        assert await worker.flush(1)
+        delete.assert_awaited_once_with(1, 10)
+        worker = Worker(repo, AsyncMock(), deliver, delete_message=delete)
+        async with repo.transaction(1) as unit:
+            notice(unit.state, 1, "Результат другой задачи")
+        assert await worker.flush(1)
+        assert delete.await_count == 1
+
+        await service.handle(1, "Вася", event_id="message:1:11")
+        assert await worker.flush(1)
+        assert [call.args for call in delete.await_args_list] == [(1, 10), (1, 11), (1, 101)]
+        async with repo.transaction(1) as unit:
+            unit.state.sessions["1"] = Session(step="summary_input")
+            notice(
+                unit.state,
+                1,
+                "PDF",
+                files=(StoredFile(name="result.pdf", content_base64="cGRm"),),
+                transient=True,
+            )
+            unit.state.sessions.pop("1")
+        assert await worker.flush(1)
+        assert delete.await_args.args == (1, 102)
+        assert not deliver.await_args.args[0].transient
+        assert not repo.read().transient_messages
+
+    asyncio.run(scenario())
+
+
 def test_pg_transaction_and_lookups(monkeypatch):
     async def scenario():
         cursor = SimpleNamespace(
@@ -140,10 +181,10 @@ def test_pg_transaction_and_lookups(monkeypatch):
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("use_router", [False, True])
+@pytest.mark.parametrize("router_mode", ["commands", "llm", None, "auto"])
 @pytest.mark.parametrize("use_summarizer", [False, True])
 @pytest.mark.parametrize("dedicated", ["", "benchmark/confirmed-model", "openrouter/auto"])
-def test_startup_shutdown(monkeypatch, use_router, use_summarizer, dedicated):
+def test_startup_shutdown(monkeypatch, router_mode, use_summarizer, dedicated):
     async def scenario():
         bot = AsyncMock()
         bot.get_me.return_value = SimpleNamespace(username="bot")
@@ -176,7 +217,15 @@ def test_startup_shutdown(monkeypatch, use_router, use_summarizer, dedicated):
             )
         )
         monkeypatch.setattr(roles, "OpenRouterLLM", llm_factory)
-        monkeypatch.setenv("TUTORING_ROUTER", "llm" if use_router else "commands")
+        monkeypatch.delenv("TUTORING_ROUTER_PROVIDER", raising=False)
+        monkeypatch.delenv("TUTORING_ROUTER_MODEL", raising=False)
+        if router_mode is None:
+            monkeypatch.delenv("TUTORING_ROUTER", raising=False)
+        else:
+            monkeypatch.setenv("TUTORING_ROUTER", router_mode)
+        if router_mode == "auto":
+            monkeypatch.setenv("TUTORING_ROUTER_PROVIDER", "invalid")
+        use_router = router_mode in (None, "llm")
         monkeypatch.delenv("TUTORING_SUMMARIZER", raising=False)
         if use_summarizer:
             monkeypatch.setenv("TUTORING_SUMMARIZER", "openrouter")

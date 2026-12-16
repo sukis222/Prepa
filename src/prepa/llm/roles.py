@@ -31,7 +31,7 @@ class Role(StrEnum):
     PREPARATION = "preparation"
     """Legacy bot: free-form request reading, source task selection, lesson summary."""
     TUTORING_ROUTER = "tutoring_router"
-    """Tutoring bot: intent classification of free text (TUTORING_ROUTER=llm)."""
+    """Tutoring bot: intent classification and lesson draft parameters (auto or llm)."""
     TUTORING_SUMMARY = "tutoring_summary"
     """Tutoring bot: quote selection for confirmed lesson summaries."""
     HOMEWORK_CHECK = "homework_check"

@@ -31,6 +31,7 @@ class PastHint(Contract):
 class ToolRequest(Contract):
     request_id: str
     topic: str = ""
+    exam_part: Literal[1, 2] | None = None
     lesson_count: Annotated[int, Field(ge=1, le=30)] = 10
     homework_count: Annotated[int, Field(ge=0, le=20)] = 5
     # Only tools that need it receive context. Lesson creation always receives "".
@@ -68,6 +69,13 @@ class ToolResult(Contract):
 
 class TeacherIntent(Contract):
     action: Literal["lesson", "assessment", "summary", "help"]
+    pupil: Annotated[str, Field(max_length=100)] = ""
+    topics: Annotated[
+        tuple[Annotated[str, Field(min_length=1, max_length=80)], ...], Field(max_length=8)
+    ] = ()
+    exam_part: Literal[1, 2] | None = None
+    lesson_count: Annotated[int, Field(ge=1, le=30)] | None = None
+    homework_count: Annotated[int, Field(ge=0, le=20)] | None = None
 
 
 class StudentIntent(Contract):

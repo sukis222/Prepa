@@ -3,11 +3,11 @@
 import re
 from dataclasses import dataclass
 
-from prepa.tutoring.catalog import LocalCatalog
+from prepa.tutoring.catalog import EXAM_PART_TITLES, LocalCatalog, exam_numbers
 
 ROOT = "root"
 PAGE_SIZE = 8
-ROOT_PAGE_SIZE = 10
+ROOT_PAGE_SIZE = 11
 SECTION = re.compile(r"<summary>(\d+)\.\s+(.+?)</summary>")
 TOPIC = re.compile(r"\s*-\s+(\d+(?:\.\d+)+)\.\s+(.+)")
 TASK_LINK = re.compile(r"\]\(([^)]+/task-[^)]+\.tex)\)")
@@ -77,6 +77,9 @@ class TopicMenu:
                 if code in exam_parts:
                     topics[code] = _Topic(title, "ege")
             topics.update(exam)
+            for exam_part, title in EXAM_PART_TITLES.items():
+                if all(f"ege-{number}" in exam for number in exam_numbers(exam_part)):
+                    topics[f"ege-full-{exam_part}"] = _Topic(title, ROOT, title)
         return cls(topics)
 
     def title(self, code: str) -> str:
@@ -98,7 +101,10 @@ class TopicMenu:
 
         start = page * size
         buttons = [
-            (self._topics[child].title, f"/topics {child} 0")
+            (
+                self._topics[child].title,
+                f"/topic_select {child}" if child.startswith("ege-full-") else f"/topics {child} 0",
+            )
             for child in children[start : start + size]
         ]
         if topic.query:

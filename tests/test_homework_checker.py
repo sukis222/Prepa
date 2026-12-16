@@ -178,9 +178,14 @@ def test_tool_downloads_supported_images_and_reports_skipped():
         Upload(kind="voice", file_id="v"),
         Upload(kind="photo", file_id="d"),
     )
-    result = run(HomeworkTool(HomeworkChecker(model), fetch)(request(uploads=uploads)))
+    tool = HomeworkTool(
+        HomeworkChecker(model), fetch, topics={"ohm-1": ("3.9.1",), "ohm-2": ("3.9.2",)}
+    )
+    result = run(tool(request(uploads=uploads)))
     assert not result.is_stub and result.text.startswith("Проверка ДЗ: 2 из 4 балла")
     assert result.text.endswith("Не проверено вложений: 3 (нужны фото JPG, PNG или WebP).")
+    assert result.task_ids == ("ohm-1",)
+    assert result.compact == "Отработано в ДЗ: 3.9.1"
     assert [i.media_type for i in model.calls[0]["images"]] == ["image/jpeg", "image/png"]
     assert fetch.await_count == 4  # the voice message is never downloaded
 
