@@ -71,7 +71,6 @@ def test_natural_lesson_keeps_slots_and_asks_only_for_missing_data():
         llm.generate.side_effect = [
             {"action": "lesson", "topics": ["Давление"]},
             {"action": "lesson", "pupil": "Вася", "lesson_count": 5},
-            {"action": "lesson", "pupil": "@vasya2"},
             {"action": "lesson", "homework_count": 0},
         ]
         bot = Orchestrator(repo, frozenset({1}), "test_bot", "topics", llm)
@@ -81,11 +80,13 @@ def test_natural_lesson_keeps_slots_and_asks_only_for_missing_data():
             return list(repo.read().outbox.values())[-1]
 
         message = await say("Давление")
-        assert "имя" in message.text and "на занятие" in message.text and "на ДЗ" in message.text
+        assert "Выберите ученика" in message.text
+        assert "Вася Иванов" in dict(message.buttons) and "Вася Петров" in dict(message.buttons)
+        assert "на занятие" in message.text and "на ДЗ" in message.text
         message = await say("Вася, 5 задач на занятие")
         assert "однозначно" in message.text and "Сколько задач нужно на ДЗ" in message.text
         assert "1–30" not in message.text
-        message = await say("@vasya2")
+        message = await say(dict(message.buttons)["Вася Петров"])
         assert message.text == "Сколько задач нужно на ДЗ (0–20)?"
         message = await say("Без ДЗ")
         assert "Ученик: Вася Петров" in message.text and "Тема: Давление" in message.text
@@ -100,7 +101,6 @@ def test_natural_lesson_keeps_slots_and_asks_only_for_missing_data():
         assert [p.get("pending_lesson_fields") for p in parsed] == [
             None,
             ["pupil", "lesson_count", "homework_count"],
-            ["pupil", "homework_count"],
             ["homework_count"],
         ]
 

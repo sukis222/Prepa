@@ -149,10 +149,10 @@ class Worker:
                     f"{job_label(unit.state, job)}\n{result.text}",
                     files=result.files,
                     buttons=(
-                        ("Выдать ученику", "/choose " + job.id),
+                        ("Отправить ученику", "/choose " + job.id),
                         ("Открыть материалы", "/result " + job.id),
                     )
-                    if result.files and not result.is_stub
+                    if not result.is_stub and any(f.audience == "student" for f in result.files)
                     else (),
                 )
         return True

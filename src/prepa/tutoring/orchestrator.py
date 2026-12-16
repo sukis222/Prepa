@@ -22,10 +22,11 @@ from prepa.schemas.tutoring import (
 from prepa.tutoring.assessment import last_lesson_topics, overlaps_issued
 from prepa.tutoring.catalog import (
     EXAM_PART_TITLES,
-    THERMODYNAMICS,
     LocalCatalog,
     exam_numbers,
+    exam_topic_numbers,
     full_exam_part,
+    is_broad_topic,
 )
 from prepa.tutoring.repository import Repository, Unit
 from prepa.tutoring.state import Job, Notice, Pupil, Session, Workspace
@@ -96,6 +97,21 @@ def resolve_lesson_pupil(state: Workspace, query: str) -> Pupil | None:
         if not matches:
             matches = [p for p in state.students.values() if names[p.id].startswith(name + " ")]
     return matches[0] if len(matches) == 1 else None
+
+
+def pupil_buttons(
+    pupils: list[Pupil], selection: str, pagination: str, page: int
+) -> tuple[tuple[str, str], ...]:
+    size = 15
+    if not 0 <= page <= max(0, (len(pupils) - 1) // size):
+        raise ValueError("invalid student page")
+    start = page * size
+    buttons = tuple((p.name, f"{selection} {p.id}") for p in pupils[start : start + size])
+    if page:
+        buttons += (("Назад", f"{pagination} {page - 1}"),)
+    if start + size < len(pupils):
+        buttons += (("Дальше", f"{pagination} {page + 1}"),)
+    return buttons
 
 
 def job_label(state: Workspace, job: Job) -> str:
@@ -370,7 +386,12 @@ class Orchestrator:
                             if session and "part" in session.values
                             else None
                         )
-                        phrases = intent.topics
+                        explicit_numbers = exam_topic_numbers(text)
+                        phrases = (
+                            tuple(f"ЕГЭ {number}" for number in explicit_numbers)
+                            if explicit_numbers
+                            else intent.topics
+                        )
                         if (
                             not phrases
                             and session
@@ -541,7 +562,7 @@ class Orchestrator:
                 or (("Добавить ученика", "/student"),),
                 transient=True,
             )
-        elif command == "/choose" and len(args) == 1:
+        elif command == "/choose" and len(args) in (1, 2):
             job = state.jobs[args[0]]
             if (
                 job.status != "ready"
@@ -550,18 +571,34 @@ class Orchestrator:
                 or job.result.is_stub
             ):
                 raise ValueError("not ready")
-            recipients = tuple(
-                (p.name, f"/send {job.id} {p.id}")
+            recipients = [
+                p
                 for p in state.students.values()
                 if p.user_id and (not job.student_id or job.student_id == p.id)
+            ]
+            buttons = pupil_buttons(
+                recipients,
+                f"/send {job.id}",
+                f"/choose {job.id}",
+                int(args[1]) if len(args) == 2 else 0,
             )
             notice(
                 state,
                 teacher,
                 "Кому выдать материалы?" if recipients else "Подходящих подключённых учеников нет.",
-                buttons=recipients or (("Ученики", "/students"),),
+                buttons=buttons or (("Ученики", "/students"),),
                 transient=True,
             )
+        elif command in ("/lesson_pupil", "/lesson_pupils") and len(args) == 1:
+            session = state.sessions.get(str(teacher))
+            if not session or "pupil" not in lesson_missing(session):
+                raise ValueError("no pupil requested")
+            if command == "/lesson_pupil":
+                session.values["pupil"] = state.students[args[0]].id
+                session.values.pop("pupil_query", None)
+                self._lesson_preview(state, teacher, session)
+            else:
+                self._lesson_preview(state, teacher, session, pupil_page=int(args[0]))
         elif command == "/students" and len(args) <= 1:
             page = int(args[0]) if args else 0
             if page < 0:
@@ -994,7 +1031,7 @@ class Orchestrator:
             )
         elif job.result:
             buttons = (
-                (("Выдать ученику", f"/choose {job.id}"),)
+                (("Отправить ученику", f"/choose {job.id}"),)
                 if job.action in (AgentAction.BUILD_LESSON, AgentAction.BUILD_ASSESSMENT)
                 and not job.published_to
                 and not job.result.is_stub
@@ -1211,7 +1248,7 @@ class Orchestrator:
         values = session.values
         topic = values["topic"]
         part = int(values["part"]) if "part" in values else None
-        broad = topic.isdecimal() or topic == THERMODYNAMICS
+        broad = is_broad_topic(topic)
         full = full_exam_part(topic) is not None
         return ToolRequest.model_validate(
             {
@@ -1230,7 +1267,9 @@ class Orchestrator:
             }
         )
 
-    def _lesson_preview(self, state: Workspace, user: int, session: Session) -> None:
+    def _lesson_preview(
+        self, state: Workspace, user: int, session: Session, *, pupil_page: int = 0
+    ) -> None:
         values = session.values
         missing = lesson_missing(session)
         title = values.get("topic_label", values.get("topic", ""))
@@ -1261,7 +1300,14 @@ class Orchestrator:
                 questions.append(
                     f"По имени «{values['pupil_query']}» не удалось однозначно выбрать ученика."
                 )
-            questions.append("Укажите полное имя или @username ученика.")
+            if state.students:
+                questions.append("Выберите ученика.")
+                buttons += pupil_buttons(
+                    list(state.students.values()), "/lesson_pupil", "/lesson_pupils", pupil_page
+                )
+            else:
+                questions.append("Сначала добавьте ученика.")
+                buttons += (("Добавить ученика", "/student"),)
         if "lesson_count" in missing and "homework_count" in missing:
             questions.append(
                 "Сколько задач нужно на занятие (1–30) и на ДЗ (0–20)? "

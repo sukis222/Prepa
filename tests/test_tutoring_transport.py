@@ -108,6 +108,22 @@ def test_delivery_projects_media_and_keyboard():
     for name in ("send_photo", "send_audio", "send_voice"):
         getattr(bot, name).assert_awaited_once()
     asyncio.run(telegram.deliver(bot, Notice(id="b", recipient=1, text="simple")))
+    asyncio.run(
+        telegram.deliver(
+            bot,
+            Notice(
+                id="c",
+                recipient=1,
+                text="Готово",
+                buttons=(("Отправить ученику", "/choose job"),),
+                files=item.files * 2,
+            ),
+        )
+    )
+    assert bot.send_message.call_args.kwargs["reply_markup"] is None
+    before_last, last = bot.send_document.call_args_list[-2:]
+    assert before_last.kwargs["reply_markup"] is None
+    assert last.kwargs["reply_markup"].inline_keyboard[0][0].callback_data == "/choose job"
 
 
 def test_chat_cleanup_survives_worker_restart_and_preserves_results():

@@ -7,9 +7,9 @@ from prepa.tutoring.catalog import (
     CHAPTER_EXAM_NUMBERS,
     EXAM_PART_TITLES,
     THERMODYNAMIC_NUMBERS,
-    THERMODYNAMIC_SUBTOPICS,
     THERMODYNAMICS,
     THERMODYNAMICS_TITLE,
+    TOPIC_OVERVIEWS,
     LocalCatalog,
     exam_numbers,
     exam_topic_number,
@@ -108,6 +108,10 @@ class TopicMenu:
         for code in available & topics.keys():
             topic = topics[code]
             topics[code] = _Topic(topic.title, topic.parent, code)
+        for code, (title, prefixes) in TOPIC_OVERVIEWS.items():
+            chapter = code.partition("-")[0]
+            if chapter in topics and any(prefix in available for prefix in prefixes):
+                topics[code] = _Topic(title, chapter, code)
         if exam:
             topics["ege"] = _Topic("Задания ЕГЭ", ROOT)
             exam_parts = {topic.parent for topic in exam.values()}
@@ -156,17 +160,14 @@ class TopicMenu:
             ):
                 exam_options[THERMODYNAMICS] = THERMODYNAMICS_TITLE
             return exam_options
-        options = {
+        return {
             topic.query: topic.title
             for code, topic in self._topics.items()
             if topic.query
             and code[0].isascii()
             and code[0].isdecimal()
-            and (not chapters or code.split(".", 1)[0] in chapters)
+            and (not chapters or re.split(r"[.-]", code, maxsplit=1)[0] in chapters)
         }
-        if any(prefix in options for prefix in THERMODYNAMIC_SUBTOPICS):
-            options[THERMODYNAMICS] = THERMODYNAMICS_TITLE
-        return options
 
     def lesson_exam_options(self, exam_part: int | None) -> dict[str, str]:
         parents = {None: {"ege-first", "ege-second"}, 1: {"ege-first"}, 2: {"ege-second"}}

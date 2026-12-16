@@ -21,6 +21,11 @@ THERMODYNAMICS = "2-thermal"
 THERMODYNAMICS_TITLE = "Термодинамика"
 THERMODYNAMIC_NUMBERS = (8, 23, 24)
 THERMODYNAMIC_SUBTOPICS = ("2.6", *(f"2.{number}" for number in range(8, 14)))
+TOPIC_OVERVIEWS: dict[str, tuple[str, tuple[str, ...]]] = {
+    THERMODYNAMICS: (THERMODYNAMICS_TITLE, THERMODYNAMIC_SUBTOPICS),
+    "3-electrostatics": ("Электростатика", tuple(f"3.{number}" for number in range(1, 8))),
+    "3-magnetism": ("Магнетизм", tuple(f"3.{number}" for number in range(17, 21))),
+}
 # Associations based on the chapter headings and numbered tasks in knowledge/README.md.
 CHAPTER_EXAM_NUMBERS: dict[str, tuple[int, ...]] = {
     "1": (1, 2, 3, 4, 5, 6, 22, 26),
@@ -35,6 +40,13 @@ _RUSSIAN_ENDING = re.compile(
     r"ая|яя|ое|ее|ые|ие|ий|ый|ой|ую|юю|ей|ом|ем|ам|ям|ах|ях|"
     r"ов|ев|ия|ию|ии|а|я|ы|и|е|у|ю)$"
 )
+_EXAM_NUMBER = re.compile(
+    r"(?:\bегэ\s*№?\s*|\bзадани(?:е|я|ю|ем|и)\s+(?:егэ\s*)?№?\s*|№\s*)"
+    r"(\d{1,2})\b(?!\.\d)"
+    r"|(?<![\d.])(\d{1,2})(?:\s*[-–](?:го|ое|е|му|м))?\s+"
+    r"задани(?:е|я|ю|ем|и)\s+егэ\b",
+    re.IGNORECASE,
+)
 
 
 def topic_terms(text: str) -> tuple[str, ...]:
@@ -47,9 +59,15 @@ def topic_terms(text: str) -> tuple[str, ...]:
     )
 
 
+def exam_topic_numbers(query: str) -> tuple[int, ...]:
+    """Extract explicitly named exam numbers, in order, from a request or topic label."""
+    numbers = (int(match[1] or match[2]) for match in _EXAM_NUMBER.finditer(query))
+    return tuple(dict.fromkeys(numbers))
+
+
 def exam_topic_number(query: str) -> int | None:
-    match = re.fullmatch(r"(?:егэ|задание|№)\s*(\d{1,2})", query.casefold().strip())
-    return int(match[1]) if match else None
+    numbers = exam_topic_numbers(query)
+    return numbers[0] if len(numbers) == 1 else None
 
 
 def full_exam_part(topic: str) -> ExamPart | None:
@@ -69,6 +87,10 @@ def _task_code(path: Path) -> str:
 
 def _code_matches(code: str, prefix: str) -> bool:
     return code == prefix or code.startswith(prefix + ".")
+
+
+def is_broad_topic(code: str) -> bool:
+    return code.isdecimal() or code in TOPIC_OVERVIEWS
 
 
 def _exam_bank_number(path: Path) -> int | None:
@@ -166,10 +188,12 @@ class LocalCatalog:
 
         entries = self.topics()
         exam = exam_topic_number(query)
-        if query == THERMODYNAMICS:
+        if query in TOPIC_OVERVIEWS:
+            _, subtopics = TOPIC_OVERVIEWS[query]
+            mapped_numbers = THERMODYNAMIC_NUMBERS if query == THERMODYNAMICS else ()
             numbers = {
                 f"task-{number:02}"
-                for number in THERMODYNAMIC_NUMBERS
+                for number in mapped_numbers
                 if exam_part in (None, 1 if number <= 20 else 2)
             }
             paths = [
@@ -179,10 +203,7 @@ class LocalCatalog:
                 or (
                     exam_part is None
                     and path.parent.name == "topics"
-                    and any(
-                        _code_matches(_task_code(path), prefix)
-                        for prefix in THERMODYNAMIC_SUBTOPICS
-                    )
+                    and any(_code_matches(_task_code(path), prefix) for prefix in subtopics)
                 )
             ]
         elif exam_part is not None:

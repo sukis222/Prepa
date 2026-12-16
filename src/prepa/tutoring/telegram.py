@@ -50,21 +50,27 @@ async def deliver(bot: Bot, item: Notice) -> tuple[int, ...]:
         if item.buttons
         else None
     )
+    keyboard_on_file = bool(
+        item.files and any(cmd.startswith("/choose ") for _, cmd in item.buttons)
+    )
     transient_ids = []
     for offset in range(0, len(item.text), 2000):
         message = await bot.send_message(
             item.recipient,
             item.text[offset : offset + 2000],
-            reply_markup=keyboard if offset + 2000 >= len(item.text) else None,
+            reply_markup=keyboard
+            if not keyboard_on_file and offset + 2000 >= len(item.text)
+            else None,
         )
         if item.transient:
             transient_ids.append(message.message_id)
-    for file in item.files:
+    for index, file in enumerate(item.files, 1):
         await bot.send_document(
             item.recipient,
             BufferedInputFile(
                 base64.b64decode(file.content_base64, validate=True), filename=file.name
             ),
+            reply_markup=keyboard if keyboard_on_file and index == len(item.files) else None,
         )
     for upload in item.uploads:
         if upload.kind == "photo":

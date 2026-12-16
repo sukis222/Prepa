@@ -162,7 +162,7 @@ def test_full_teacher_student_flow_survives_reconstruction(tmp_path):
         assert lesson.status == "ready"
         assert lesson.request.student_context == ""
         assert not set(lesson.result.lesson_ids) & set(lesson.result.homework_ids)
-        await press(1, "Выдать ученику")
+        await press(1, "Отправить ученику")
         await press(1, "Андрей")
         assert latest(1).text == "Кому выдать материалы?"
         assert not repo.read().jobs[job_id].delivered_to_student

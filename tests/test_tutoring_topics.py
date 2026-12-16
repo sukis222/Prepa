@@ -2,7 +2,12 @@ from pathlib import Path
 
 import pytest
 
-from prepa.tutoring.catalog import THERMODYNAMIC_SUBTOPICS, THERMODYNAMICS, LocalCatalog
+from prepa.tutoring.catalog import (
+    THERMODYNAMIC_SUBTOPICS,
+    THERMODYNAMICS,
+    LocalCatalog,
+    exam_topic_numbers,
+)
 from prepa.tutoring.topics import TopicMenu, match_lesson_options
 
 
@@ -113,6 +118,38 @@ def test_lesson_resolution_uses_available_chapters_and_inflected_names():
     assert {" ".join(card.statement.split()) for card in catalog.candidates("2.11")} < {
         " ".join(card.statement.split()) for card in catalog.candidates("2")
     }
+
+
+def test_numbered_exam_request_goes_to_numbered_bank():
+    catalog = LocalCatalog(Path(__file__).resolve().parents[1])
+    prompt = "Дай 6 задач из 12-го задания ЕГЭ по магнетизму и 7 на ДЗ"
+    assert exam_topic_numbers(prompt) == (12,)
+    assert exam_topic_numbers("Задание ЕГЭ №12 и ЕГЭ 25") == (12, 25)
+    assert exam_topic_numbers("Тема 3.9.1, 6 задач к ЕГЭ и 7 на ДЗ") == ()
+    selected = catalog.candidates(prompt)
+    assert selected == catalog.candidates("ЕГЭ 12")
+    assert all(card.directory.name == "fipi-physics" for card in selected)
+    with pytest.raises(ValueError, match="Тема не найдена"):
+        catalog.candidates(prompt, 2)
+
+
+def test_electrodynamics_overviews_keep_their_own_subtopics():
+    catalog = LocalCatalog(Path(__file__).resolve().parents[1])
+    topics = TopicMenu.from_catalog(catalog)
+    options = topics.lesson_options(("3",), None)
+
+    for query, code, prefixes in (
+        ("по электростатике", "3-electrostatics", ("3.2", "3.7")),
+        ("по магнетизму", "3-magnetism", ("3.17", "3.19")),
+    ):
+        assert match_lesson_options(query, options) == (code,)
+        assert topics.selection(code) == code
+        cards = catalog.varied_lesson_candidates(code, None, "chapter", False)
+        assert all(card.exam_number is None for card in cards)
+        card_ids = {card.id for card in cards}
+        assert all(
+            card_ids.intersection(card.id for card in catalog.candidates(p)) for p in prefixes
+        )
 
 
 def test_varied_thermodynamics_interleaves_subtopics_and_part_two():
