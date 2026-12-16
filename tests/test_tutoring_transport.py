@@ -83,6 +83,23 @@ def test_errors_and_callbacks():
     asyncio.run(scenario())
 
 
+def test_teacher_voice_is_forwarded_as_text(monkeypatch):
+    repo = MemoryRepository()
+    service = Orchestrator(repo, frozenset({1}), "test_bot", "topics", AsyncMock())
+    handle = AsyncMock(return_value=None)
+    monkeypatch.setattr(service, "handle", handle)
+    transcribe = AsyncMock(return_value="Дай шесть задач по оптике")
+    monkeypatch.setattr(telegram, "voice_request", transcribe)
+    bot = AsyncMock()
+    router = telegram.create_router(service, bot=bot, speech_key="fixture")
+    incoming = message(text=None, voice=SimpleNamespace(file_id="voice"))
+    asyncio.run(router.message.handlers[0].callback(incoming))
+    assert handle.await_args.args == (1, "Дай шесть задач по оптике")
+    assert handle.await_args.kwargs["uploads"] == ()
+    assert handle.await_args.kwargs["event_id"] == "voice:1:4"
+    assert bot.set_my_commands.await_args.args[0][0].command == "lesson"
+
+
 def test_delivery_projects_media_and_keyboard():
     bot = SimpleNamespace(
         **{

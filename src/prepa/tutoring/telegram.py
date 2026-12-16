@@ -11,10 +11,13 @@ from pathlib import Path
 from aiogram import Bot, Dispatcher, Router
 from aiogram.exceptions import TelegramAPIError
 from aiogram.types import (
+    BotCommand,
+    BotCommandScopeChat,
     BufferedInputFile,
     CallbackQuery,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    MenuButtonCommands,
     Message,
 )
 
@@ -23,12 +26,13 @@ from prepa.agents.homework_checker import HomeworkChecker
 from prepa.bot.settings import Settings
 from prepa.llm import ModelRegistry, Role
 from prepa.llm.images import MAX_IMAGE_BYTES
+from prepa.llm.speech import transcribe_audio
 from prepa.schemas.tutoring import ToolRequest, ToolResult, Upload
 from prepa.tutoring.assessment import AssessmentBuilder
 from prepa.tutoring.catalog import BankDocuments, LessonBuilder, LocalCatalog
 from prepa.tutoring.hints import HintTool
 from prepa.tutoring.homework import HomeworkTool, exam_lines, homework_topics
-from prepa.tutoring.orchestrator import Orchestrator
+from prepa.tutoring.orchestrator import STUDENT_MENU, TEACHER_MENU, Orchestrator
 from prepa.tutoring.repository import PostgresWorkflow
 from prepa.tutoring.state import Notice
 from prepa.tutoring.summary import TutorSummarizer, is_transcript_attachment
@@ -39,15 +43,16 @@ from prepa.tutoring.worker import Worker
 logger = logging.getLogger(__name__)
 
 
-async def deliver(bot: Bot, item: Notice) -> tuple[int, ...]:
+async def deliver(bot: Bot, item: Notice, *, native_menu: bool = False) -> tuple[int, ...]:
+    buttons = () if native_menu and item.buttons in (TEACHER_MENU, STUDENT_MENU) else item.buttons
     keyboard = (
         InlineKeyboardMarkup(
             inline_keyboard=[
                 [InlineKeyboardButton(text=label, callback_data=command)]
-                for label, command in item.buttons
+                for label, command in buttons
             ]
         )
-        if item.buttons
+        if buttons
         else None
     )
     keyboard_on_file = bool(
@@ -89,8 +94,27 @@ async def delete_message(bot: Bot, chat_id: int, message_id: int) -> None:
         await bot.delete_message(chat_id, message_id)
 
 
-def create_router(service: Orchestrator) -> Router:
+def menu_commands(menu: tuple[tuple[str, str], ...]) -> list[BotCommand]:
+    return [
+        BotCommand(command=command.removeprefix("/"), description=label) for label, command in menu
+    ]
+
+
+async def voice_request(bot: Bot, upload: Upload, api_key: str) -> str:
+    file = await bot.get_file(upload.file_id)
+    if not file.file_path or file.file_size is None or file.file_size > 20_000_000:
+        raise ValueError("Recording cannot be downloaded")
+    buffer = BytesIO()
+    await bot.download_file(file.file_path, destination=buffer)
+    path = Path(file.file_path)
+    if path.suffix.lower() == ".oga":
+        path = path.with_suffix(".ogg")
+    return await transcribe_audio(api_key, path.name, buffer.getvalue())
+
+
+def create_router(service: Orchestrator, *, bot: Bot | None = None, speech_key: str = "") -> Router:
     router = Router(name="tutoring")
+    teacher_menus: set[int] = set()
 
     @router.message()
     async def message_handler(message: Message) -> None:
@@ -117,10 +141,43 @@ def create_router(service: Orchestrator) -> Router:
             await message.answer("Пришлите текст, фото, документ или запись занятия.")
             return
         try:
+            event_kind = "message"
+            if bot:
+                user = message.from_user.id
+                teacher = await service.repository.resolve(
+                    user
+                ) is None and service.teacher_allowed(user)
+                if teacher and user not in teacher_menus:
+                    with suppress(TelegramAPIError):
+                        await bot.set_my_commands(
+                            menu_commands(TEACHER_MENU), scope=BotCommandScopeChat(chat_id=user)
+                        )
+                        teacher_menus.add(user)
+                if teacher and uploads and uploads[0].kind in ("audio", "voice"):
+                    async with service.repository.transaction(user) as unit:
+                        session = unit.state.sessions.get(str(user))
+                    if session is None or session.step.startswith("lesson_"):
+                        if not speech_key or not service.llm:
+                            await message.answer(
+                                "Голосовые запросы недоступны. Напишите запрос текстом."
+                            )
+                            return
+                        try:
+                            text = await voice_request(bot, uploads[0], speech_key)
+                            if text.startswith("/"):
+                                raise ValueError("Transcription must be a plain-text request")
+                        except Exception:
+                            await message.answer(
+                                "Не удалось распознать запись. "
+                                "Пришлите короткое голосовое или текст."
+                            )
+                            return
+                        uploads = ()
+                        event_kind = "voice"
             response = await service.handle(
                 message.from_user.id,
                 text,
-                event_id=f"message:{message.chat.id}:{message.message_id}",
+                event_id=f"{event_kind}:{message.chat.id}:{message.message_id}",
                 username=message.from_user.username or "",
                 uploads=uploads,
             )
@@ -250,12 +307,16 @@ async def run(settings: Settings) -> None:
         worker = Worker(
             repository,
             tools,
-            lambda item: deliver(bot, item),
+            lambda item: deliver(bot, item, native_menu=True),
             settings.teacher_ids,
             delete_message=lambda chat_id, message_id: delete_message(bot, chat_id, message_id),
         )
         dispatcher = Dispatcher()
-        dispatcher.include_router(create_router(service))
+        await bot.set_my_commands(menu_commands(STUDENT_MENU))
+        await bot.set_chat_menu_button(menu_button=MenuButtonCommands())
+        dispatcher.include_router(
+            create_router(service, bot=bot, speech_key=os.environ.get("OPENAI_API_KEY", "").strip())
+        )
         jobs, outbox = (
             asyncio.create_task(worker.run_jobs()),
             asyncio.create_task(worker.run_outbox()),
