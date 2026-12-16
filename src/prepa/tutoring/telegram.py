@@ -4,6 +4,7 @@ import asyncio
 import base64
 import logging
 import os
+import re
 from contextlib import suppress
 from io import BytesIO
 from pathlib import Path
@@ -167,9 +168,9 @@ def create_router(service: Orchestrator, *, bot: Bot | None = None, speech_key: 
             event_kind = "message"
             if bot:
                 user = message.from_user.id
-                teacher = await service.repository.resolve(
-                    user
-                ) is None and service.teacher_allowed(user)
+                teacher = await service.repository.resolve(user) is None and (
+                    await service.is_teacher(user)
+                )
                 if teacher and user not in teacher_menus:
                     with suppress(TelegramAPIError):
                         await bot.set_my_commands(
@@ -287,6 +288,9 @@ async def run(settings: Settings) -> None:
     repository = PostgresWorkflow(settings.database_url)
     task_topics = await asyncio.to_thread(homework_topics, catalog)
     router_mode = os.environ.get("TUTORING_ROUTER", "auto")
+    access_code = os.environ.get("TEACHER_ACCESS_CODE", "").strip()
+    if access_code and not re.fullmatch(r"[A-Za-z0-9_-]{8,50}", access_code):
+        raise ValueError("TEACHER_ACCESS_CODE: 8–50 символов A-Z, a-z, 0-9, _ или -")
     async with Bot(settings.token) as bot, ModelRegistry() as models:
         llm = None
         if router_mode in ("auto", "llm"):
@@ -306,6 +310,7 @@ async def run(settings: Settings) -> None:
             llm,
             hint_limit=positive("HINT_DAILY_LIMIT", 10),
             task_topics=task_topics,
+            access_code=access_code,
         )
         documents = BankDocuments(root, engine=os.environ.get("LATEX_ENGINE", "xelatex"))
         summarizer = TutorSummarizer(summary_llm)
@@ -333,7 +338,9 @@ async def run(settings: Settings) -> None:
             repository,
             tools,
             lambda item: deliver(bot, item, native_menu=True),
-            settings.teacher_ids,
+            # Teachers who joined by code are not in the allowlist; every workspace owner
+            # is a teacher then (workspaces exist only for allowed or code-granted accounts).
+            None if access_code else settings.teacher_ids,
             delete_message=lambda chat_id, message_id: delete_message(bot, chat_id, message_id),
             edit_notice=lambda item, message_id: edit_notice(
                 bot, item, message_id, native_menu=True

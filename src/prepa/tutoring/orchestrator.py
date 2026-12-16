@@ -332,8 +332,11 @@ class Orchestrator:
         catalog: LocalCatalog | None = None,
         *,
         task_topics: dict[str, tuple[str, ...]] | None = None,
+        access_code: str = "",
     ):
         self.repository, self.teacher_ids = repository, teacher_ids
+        # Demo access: /start teacher_<code> makes any unbound account a teacher.
+        self.access_code = access_code
         self.bot_username, self.topics, self.llm = bot_username, topics, llm
         self.hint_limit = hint_limit
         self.catalog = catalog
@@ -356,6 +359,12 @@ class Orchestrator:
     def teacher_allowed(self, user_id: int) -> bool:
         return self.teacher_ids is None or user_id in self.teacher_ids
 
+    async def is_teacher(self, user_id: int) -> bool:
+        """Allowlisted, or joined with the demo access code while it is enabled."""
+        if self.teacher_allowed(user_id):
+            return True
+        return bool(self.access_code) and await self.repository.granted(user_id)
+
     async def handle(
         self,
         user_id: int,
@@ -369,13 +378,26 @@ class Orchestrator:
         if len(text) > 100000:
             return "Текст слишком длинный: максимум 100000 символов."
         binding = await self.repository.resolve(user_id)
+        if text.startswith("/start teacher_"):
+            code = text.removeprefix("/start teacher_").strip()
+            valid = bool(self.access_code) and secrets.compare_digest(
+                code.encode(), self.access_code.encode()
+            )
+            if not valid:
+                return "Код доступа преподавателя неверный или вход по коду выключен."
+            if binding is not None:
+                return "Этот аккаунт привязан как ученик. Для роли преподавателя нужен другой."
+            if not await self.is_teacher(user_id):
+                async with self.repository.transaction(user_id) as unit:
+                    unit.state.granted_by_code = True
+            text = "/start"
         if text.startswith("/start join_"):
             token = text.removeprefix("/start join_")
             invitation = await self.repository.invitation(token)
             if invitation is None or binding is not None:
                 return "Приглашение недоступно или аккаунт уже привязан."
             teacher_id, student_id = invitation
-            if not self.teacher_allowed(teacher_id):
+            if not await self.is_teacher(teacher_id):
                 return "Приглашение недоступно."
             if user_id == teacher_id:
                 return "Нельзя привязать преподавателя как собственного ученика."
@@ -401,7 +423,7 @@ class Orchestrator:
                 "Заявка отправлена преподавателю. После подтверждения здесь появится приветствие."
             )
         teacher_id, student_id = binding if binding else (user_id, "")
-        if not student_id and not self.teacher_allowed(user_id):
+        if not student_id and not await self.is_teacher(user_id):
             return "Для входа ученика откройте приглашение преподавателя."
         incoming_text = text
         student_unsupported = False

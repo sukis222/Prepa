@@ -66,6 +66,8 @@ class Notice(Record):
 
 
 class Workspace(Record):
+    # Set when the teacher joined with the demo access code instead of the allowlist.
+    granted_by_code: bool = False
     students: dict[str, Pupil] = Field(default_factory=dict)
     sessions: dict[str, Session] = Field(default_factory=dict)
     jobs: dict[str, Job] = Field(default_factory=dict)

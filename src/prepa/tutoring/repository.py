@@ -28,6 +28,7 @@ class Repository(Protocol):
     async def resolve(self, user_id: int) -> tuple[int, str] | None: ...
     async def invitation(self, token: str) -> tuple[int, str] | None: ...
     async def owners(self) -> list[int]: ...
+    async def granted(self, user_id: int) -> bool: ...
 
 
 class PostgresWorkflow:
@@ -102,6 +103,18 @@ class PostgresWorkflow:
                 )
             ).fetchone()
             return (int(row[0]), str(row[1])) if row else None
+
+    async def granted(self, user_id: int) -> bool:
+        """Whether the account became a teacher with the demo access code; read-only."""
+        async with await AsyncConnection.connect(self.dsn, connect_timeout=10) as conn:
+            row = await (
+                await conn.execute(
+                    "SELECT payload->>'granted_by_code' FROM tutoring_workspaces "
+                    "WHERE teacher_id=%s",
+                    (user_id,),
+                )
+            ).fetchone()
+            return row is not None and row[0] == "true"
 
     async def owners(self) -> list[int]:
         async with await AsyncConnection.connect(self.dsn, connect_timeout=10) as conn:
