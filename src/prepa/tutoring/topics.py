@@ -3,7 +3,18 @@
 import re
 from dataclasses import dataclass
 
-from prepa.tutoring.catalog import EXAM_PART_TITLES, LocalCatalog, exam_numbers
+from prepa.tutoring.catalog import (
+    CHAPTER_EXAM_NUMBERS,
+    EXAM_PART_TITLES,
+    THERMODYNAMIC_NUMBERS,
+    THERMODYNAMIC_SUBTOPICS,
+    THERMODYNAMICS,
+    THERMODYNAMICS_TITLE,
+    LocalCatalog,
+    exam_numbers,
+    exam_topic_number,
+    topic_terms,
+)
 
 ROOT = "root"
 PAGE_SIZE = 8
@@ -13,6 +24,33 @@ TOPIC = re.compile(r"\s*-\s+(\d+(?:\.\d+)+)\.\s+(.+)")
 TASK_LINK = re.compile(r"\]\(([^)]+/task-[^)]+\.tex)\)")
 TOPIC_TASK = re.compile(r"task-(\d+(?:-\d+)+)")
 EXAM_ROW = re.compile(r"\|\s*(\d{1,2})\s*\|\s*\[([^\]]+)\]\(([^)]+)\)")
+
+
+def match_lesson_options(query: str, options: dict[str, str]) -> tuple[str, ...]:
+    """Return exact codes or the strongest phrase matches in the supplied scope."""
+    identifier = query.strip().casefold()
+    if number := exam_topic_number(query):
+        identifier = f"егэ {number}"
+    for code in options:
+        if code.casefold() == identifier:
+            return (code,)
+    terms = topic_terms(query)
+    if not terms:
+        return ()
+    exact = tuple(code for code, label in options.items() if topic_terms(label) == terms)
+    if exact:
+        # A parent and a bank linked directly to its identically named leaf are distinct.
+        return tuple(
+            code for code in exact if not any(other.startswith(code + ".") for other in exact)
+        )
+    components = tuple(
+        code
+        for code, label in options.items()
+        if terms in (topic_terms(component) for component in re.split(r"\s+и\s+|:", label))
+    )
+    if components:
+        return components
+    return tuple(code for code, label in options.items() if set(terms) <= set(topic_terms(label)))
 
 
 @dataclass(frozen=True)
@@ -64,7 +102,7 @@ class TopicMenu:
                 if path_code := TOPIC_TASK.fullmatch(linked.stem):
                     path_parts = path_code[1].split("-")
                     available.update(
-                        ".".join(path_parts[:depth]) for depth in range(2, len(path_parts) + 1)
+                        ".".join(path_parts[:depth]) for depth in range(1, len(path_parts) + 1)
                     )
 
         for code in available & topics.keys():
@@ -90,6 +128,53 @@ class TopicMenu:
         if not query:
             raise ValueError("Для этой темы нет доступного набора задач.")
         return query
+
+    def lesson_chapters(self) -> dict[str, str]:
+        return {
+            code: self.title(code)
+            for code in self._children.get(ROOT, ())
+            if code.isascii() and code.isdecimal() and self._topics[code].query
+        }
+
+    def has_full_exam(self, part: int) -> bool:
+        return f"ege-full-{part}" in self._topics
+
+    def lesson_options(self, chapters: tuple[str, ...], exam_part: int | None) -> dict[str, str]:
+        if exam_part is not None:
+            exam_options = self.lesson_exam_options(exam_part)
+            if chapters:
+                allowed_codes = {
+                    f"ЕГЭ {number}"
+                    for chapter in chapters
+                    for number in CHAPTER_EXAM_NUMBERS.get(chapter, ())
+                }
+                exam_options = {
+                    code: title for code, title in exam_options.items() if code in allowed_codes
+                }
+            if exam_part == 2 and any(
+                f"ЕГЭ {number}" in exam_options for number in THERMODYNAMIC_NUMBERS
+            ):
+                exam_options[THERMODYNAMICS] = THERMODYNAMICS_TITLE
+            return exam_options
+        options = {
+            topic.query: topic.title
+            for code, topic in self._topics.items()
+            if topic.query
+            and code[0].isascii()
+            and code[0].isdecimal()
+            and (not chapters or code.split(".", 1)[0] in chapters)
+        }
+        if any(prefix in options for prefix in THERMODYNAMIC_SUBTOPICS):
+            options[THERMODYNAMICS] = THERMODYNAMICS_TITLE
+        return options
+
+    def lesson_exam_options(self, exam_part: int | None) -> dict[str, str]:
+        parents = {None: {"ege-first", "ege-second"}, 1: {"ege-first"}, 2: {"ege-second"}}
+        return {
+            topic.query: topic.title.partition(". ")[2]
+            for topic in self._topics.values()
+            if topic.parent in parents.get(exam_part, set())
+        }
 
     def view(self, code: str = ROOT, page: int = 0) -> tuple[str, tuple[tuple[str, str], ...]]:
         code = code or ROOT

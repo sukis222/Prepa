@@ -31,7 +31,10 @@ class PastHint(Contract):
 class ToolRequest(Contract):
     request_id: str
     topic: str = ""
+    topic_label: Annotated[str, Field(max_length=2000)] = ""
     exam_part: Literal[1, 2] | None = None
+    varied: bool = False
+    prefer_harder: bool = False
     lesson_count: Annotated[int, Field(ge=1, le=30)] = 10
     homework_count: Annotated[int, Field(ge=0, le=20)] = 5
     # Only tools that need it receive context. Lesson creation always receives "".
@@ -73,9 +76,18 @@ class TeacherIntent(Contract):
     topics: Annotated[
         tuple[Annotated[str, Field(min_length=1, max_length=80)], ...], Field(max_length=8)
     ] = ()
+    chapters: Annotated[
+        tuple[Annotated[str, Field(pattern=r"^\d+$", max_length=4)], ...], Field(max_length=8)
+    ] = ()
     exam_part: Literal[1, 2] | None = None
+    varied: bool | None = None
+    prefer_harder: bool | None = None
     lesson_count: Annotated[int, Field(ge=1, le=30)] | None = None
     homework_count: Annotated[int, Field(ge=0, le=20)] | None = None
+
+
+class LessonTopicChoice(Contract):
+    code: Annotated[str, Field(max_length=100)] | None
 
 
 class StudentIntent(Contract):

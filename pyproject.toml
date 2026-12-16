@@ -28,7 +28,7 @@ where = ["src"]
 "prepa.agents.reviewer" = ["prompt.md"]
 "prepa.agents.homework_checker" = ["prompt.md"]
 "prepa.agents.hint_coach" = ["prompt.md"]
-"prepa.agents.orchestrator" = ["teacher-intent.md", "student-intent.md"]
+"prepa.agents.orchestrator" = ["teacher-intent.md", "student-intent.md", "lesson-topic.md"]
 "prepa.task_bank.fipi" = ["*.pem"]
 
 [tool.setuptools.exclude-package-data]

@@ -20,10 +20,17 @@ from prepa.schemas.tutoring import (
     Upload,
 )
 from prepa.tutoring.assessment import last_lesson_topics, overlaps_issued
-from prepa.tutoring.catalog import EXAM_PART_TITLES, LocalCatalog, exam_numbers, full_exam_part
+from prepa.tutoring.catalog import (
+    EXAM_PART_TITLES,
+    THERMODYNAMICS,
+    LocalCatalog,
+    exam_numbers,
+    full_exam_part,
+)
 from prepa.tutoring.repository import Repository, Unit
 from prepa.tutoring.state import Job, Notice, Pupil, Session, Workspace
 from prepa.tutoring.summary import has_transcript_roles, is_transcript_attachment
+from prepa.tutoring.topic_resolution import LessonTopicResolution, resolve_lesson_topics
 from prepa.tutoring.topics import TopicMenu
 
 TEACHER_HELP = "Меню преподавателя. Выберите, что хотите сделать."
@@ -95,7 +102,7 @@ def job_label(state: Workspace, job: Job) -> str:
     label = JOB_LABELS.get(job.action, "Запрос")
     pupil = state.students.get(job.student_id)
     if job.request.topic:
-        label += f" «{job.request.topic}»"
+        label += f" «{job.request.topic_label or job.request.topic}»"
     if pupil:
         label += f" ({pupil.name})"
     return label
@@ -322,6 +329,7 @@ class Orchestrator:
         incoming_text = text
         student_unsupported = False
         lesson_intent: TeacherIntent | None = None
+        topic_resolution: LessonTopicResolution | None = None
         session: Session | None = None
         lesson_followup = False
         # Free-text intent recognition is optional. The model cannot execute a tool or set identity.
@@ -343,12 +351,44 @@ class Orchestrator:
             ):
                 try:
                     intent = await classify_intent(
-                        self.llm, "student" if student_id else "teacher", text, missing=missing
+                        self.llm,
+                        "student" if student_id else "teacher",
+                        text,
+                        missing=missing,
+                        chapters=(
+                            self.topics.lesson_chapters()
+                            if not student_id and isinstance(self.topics, TopicMenu)
+                            else None
+                        ),
                     )
                     if intent.action == "unsupported":
                         student_unsupported = True
                     elif isinstance(intent, TeacherIntent) and intent.action == "lesson":
                         lesson_intent = intent
+                        part_before = (
+                            int(session.values["part"])
+                            if session and "part" in session.values
+                            else None
+                        )
+                        phrases = intent.topics
+                        if (
+                            not phrases
+                            and session
+                            and intent.exam_part is not None
+                            and intent.exam_part != part_before
+                        ):
+                            label = session.values.get("topic_label") or session.values.get(
+                                "topic", ""
+                            )
+                            phrases = tuple(value.strip() for value in label.split(";") if value)
+                        if phrases and isinstance(self.topics, TopicMenu):
+                            topic_resolution = await resolve_lesson_topics(
+                                self.topics,
+                                phrases,
+                                intent.chapters,
+                                intent.exam_part or part_before,
+                                self.llm,
+                            )
                     elif idle:
                         text = "/" + intent.action
                 except (ValueError, TimeoutError, LLMError):
@@ -369,7 +409,9 @@ class Orchestrator:
                         active = session or Session(step="lesson_topic", values={"natural": "1"})
                         state.sessions[str(user_id)] = active
                         if lesson_intent:
-                            self._apply_lesson_intent(state, active, lesson_intent)
+                            self._apply_lesson_intent(
+                                state, active, lesson_intent, topic_resolution
+                            )
                         self._lesson_preview(state, user_id, active)
                 else:
                     await self._respond(unit, teacher_id, user_id, student_id, text, uploads)
@@ -541,8 +583,9 @@ class Orchestrator:
         elif command == "/pupil" and len(args) == 1:
             pupil = state.students[args[0]]
             assignment, submitted = homework_status(state, pupil.id)
+            title = assignment.request.topic_label or assignment.request.topic if assignment else ""
             status = (
-                f"Текущее ДЗ: {assignment.request.topic or 'занятие по физике'}. "
+                f"Текущее ДЗ: {title or 'занятие по физике'}. "
                 + ("Отправлено на проверку." if submitted else "Ещё не отправлено на проверку.")
                 if assignment
                 else "Выданного домашнего задания пока нет."
@@ -620,6 +663,33 @@ class Orchestrator:
                         if not action.startswith("/topic_select ")
                     )
                 notice(state, teacher, text, buttons=buttons, transient=True)
+        elif command == "/topic_option" and len(args) == 2:
+            session = state.sessions.get(str(teacher))
+            if (
+                session is None
+                or session.step != "lesson_topic"
+                or session.values.get("option_token") != args[0]
+            ):
+                raise ValueError("stale topic option")
+            options = json.loads(session.values["topic_options"])
+            index = int(args[1])
+            if not 0 <= index < len(options):
+                raise ValueError("invalid topic option")
+            code, title = options[index]
+            self._apply_topic_resolution(session, LessonTopicResolution({code: title}))
+            self._lesson_preview(state, teacher, session)
+        elif command == "/topic_any_part" and not args and isinstance(self.topics, TopicMenu):
+            session = state.sessions.get(str(teacher))
+            if not session or session.step != "lesson_topic" or "part" not in session.values:
+                raise ValueError("no part to clear")
+            session.values.pop("part")
+            if topic_missing := session.values.get("topic_missing"):
+                phrases = tuple(
+                    topic.strip() for topic in topic_missing.split(";") if topic.strip()
+                )
+                resolution = await resolve_lesson_topics(self.topics, phrases, (), None, None)
+                self._apply_topic_resolution(session, resolution)
+            self._lesson_preview(state, teacher, session)
         elif command == "/topic_select" and len(args) == 1 and isinstance(self.topics, TopicMenu):
             session = state.sessions.get(str(teacher))
             if session and session.step != "lesson_topic":
@@ -628,8 +698,10 @@ class Orchestrator:
             if session is None:
                 session = Session(step="lesson_topic")
                 state.sessions[str(teacher)] = session
-            session.values["topic_label"] = self.topics.title(args[0])
-            await self._input(unit, teacher, teacher, session, topic, ())
+            part = int(session.values["part"]) if "part" in session.values else None
+            resolution = await resolve_lesson_topics(self.topics, (topic,), (), part, None)
+            self._apply_topic_resolution(session, resolution)
+            self._lesson_preview(state, teacher, session)
         elif command == "/lesson":
             state.sessions[str(teacher)] = Session(step="lesson_topic")
             notice(
@@ -682,9 +754,8 @@ class Orchestrator:
             for pupil in state.students.values():
                 assignment, submitted = homework_status(state, pupil.id)
                 if assignment and not submitted:
-                    outstanding.append(
-                        f"• {pupil.name} — {assignment.request.topic or 'занятие по физике'}"
-                    )
+                    title = assignment.request.topic_label or assignment.request.topic
+                    outstanding.append(f"• {pupil.name} — {title or 'занятие по физике'}")
             notice(
                 state,
                 teacher,
@@ -975,7 +1046,8 @@ class Orchestrator:
             )
         ):
             stamp = datetime.now(UTC).isoformat(timespec="seconds")
-            pupil.journal.append(f"Проверка ДЗ · {stamp}\nЗанятие: {parent.request.topic}\n{text}")
+            title = parent.request.topic_label or parent.request.topic
+            pupil.journal.append(f"Проверка ДЗ · {stamp}\nЗанятие: {title}\n{text}")
             compact = pupil.compact.splitlines()
             evidence = (
                 job.result.compact.splitlines() if decision == "approved" and job.result else []
@@ -985,7 +1057,8 @@ class Orchestrator:
                 if line not in compact and len("\n".join((*compact, line))) <= 6000:
                     compact.append(line)
             pupil.compact = "\n".join(compact)
-        work = f" «{parent.request.topic}»" if parent and parent.request.topic else ""
+        title = parent.request.topic_label or parent.request.topic if parent else ""
+        work = f" «{title}»" if title else ""
         notice(
             state,
             pupil.user_id,
@@ -1067,7 +1140,11 @@ class Orchestrator:
             session.values.update(part=str(part), lesson=str(len(exam_numbers(part))), homework="0")
 
     def _apply_lesson_intent(
-        self, state: Workspace, session: Session, intent: TeacherIntent
+        self,
+        state: Workspace,
+        session: Session,
+        intent: TeacherIntent,
+        topic_resolution: LessonTopicResolution | None = None,
     ) -> None:
         values = session.values
         if intent.pupil:
@@ -1079,27 +1156,75 @@ class Orchestrator:
             else:
                 values.pop("pupil", None)
         if intent.exam_part is not None:
+            if values.get("part") != str(intent.exam_part):
+                values.pop("matched_topics", None)
             values["part"] = str(intent.exam_part)
+        for key in ("varied", "prefer_harder"):
+            if (preference := getattr(intent, key)) is not None:
+                values[key] = "1" if preference else "0"
         for key, count in (("lesson", intent.lesson_count), ("homework", intent.homework_count)):
             if count is not None:
                 values[key] = str(count)
         topic = "; ".join(intent.topics)
-        if topic:
+        if topic_resolution is not None:
+            self._apply_topic_resolution(session, topic_resolution)
+        elif topic:
             values.pop("topic_label", None)
             self._set_lesson_topic(session, topic)
-        elif intent.exam_part is not None and "topic" not in values:
+        elif (
+            intent.exam_part is not None
+            and "topic" not in values
+            and not isinstance(self.topics, TopicMenu)
+        ):
             self._set_lesson_topic(session, EXAM_PART_TITLES[intent.exam_part])
         elif "topic" in values and full_exam_part(values["topic"]):
             self._set_lesson_topic(session, values["topic"])
 
+    def _apply_topic_resolution(self, session: Session, resolution: LessonTopicResolution) -> None:
+        values = session.values
+        matched = json.loads(values.pop("matched_topics", "{}"))
+        matched.update(resolution.matched)
+        for key in ("topic_label", "topic_missing", "topic_options", "option_token"):
+            values.pop(key, None)
+        if resolution.unresolved:
+            values.pop("topic", None)
+            values.pop("catalog_topic", None)
+            values["matched_topics"] = json.dumps(matched, ensure_ascii=False)
+            values["topic_missing"] = "; ".join(resolution.unresolved)
+            if resolution.suggestions:
+                values["topic_options"] = json.dumps(
+                    list(resolution.suggestions.items())[:5], ensure_ascii=False
+                )
+                values["option_token"] = new_id()
+        else:
+            if len(matched) > 1 and any(full_exam_part(code) for code in matched):
+                values.pop("topic", None)
+                values.pop("catalog_topic", None)
+                values["topic_missing"] = "; ".join(matched.values())
+                return
+            self._set_lesson_topic(session, "; ".join(matched))
+            values["topic_label"] = "; ".join(matched.values())
+            values["catalog_topic"] = "1"
+
     @staticmethod
     def _lesson_request(session: Session) -> ToolRequest:
         values = session.values
+        topic = values["topic"]
+        part = int(values["part"]) if "part" in values else None
+        broad = topic.isdecimal() or topic == THERMODYNAMICS
+        full = full_exam_part(topic) is not None
         return ToolRequest.model_validate(
             {
                 "request_id": "preview",
-                "topic": values["topic"],
-                "exam_part": int(values["part"]) if "part" in values else None,
+                "topic": topic,
+                "topic_label": values.get("topic_label", ""),
+                "exam_part": part,
+                "varied": not full and values.get("varied", "1" if broad else "0") == "1",
+                "prefer_harder": (
+                    not full
+                    and part != 1
+                    and values.get("prefer_harder", "1" if broad else "0") == "1"
+                ),
                 "lesson_count": int(values["lesson"]),
                 "homework_count": int(values["homework"]),
             }
@@ -1112,8 +1237,25 @@ class Orchestrator:
         questions = []
         buttons: tuple[tuple[str, str], ...] = ()
         if "topics" in missing:
-            questions.append("Укажите тему занятия.")
+            if topic_missing := values.get("topic_missing"):
+                questions.append(
+                    f"Не удалось однозначно подобрать тему «{topic_missing}» "
+                    "в доступной части банка. Уточните название или выберите тему."
+                )
+            else:
+                questions.append("Укажите тему занятия.")
             buttons = (("Темы", "/topics"),)
+            if topic_options := values.get("topic_options"):
+                token = values["option_token"]
+                buttons = (
+                    tuple(
+                        (label, f"/topic_option {token} {index}")
+                        for index, (_, label) in enumerate(json.loads(topic_options))
+                    )
+                    + buttons
+                )
+            if "part" in values:
+                buttons += (("Искать по всем частям ЕГЭ", "/topic_any_part"),)
         if "pupil" in missing:
             if values.get("pupil_query"):
                 questions.append(
@@ -1151,11 +1293,16 @@ class Orchestrator:
             else ""
         )
         confirmation = " Можно ответить «да»." if values.get("natural") else ""
+        preferences = ""
+        if request.varied:
+            preferences += "Разнообразный подбор задач. "
+        if request.prefer_harder:
+            preferences += "Приоритет более сложным задачам. "
         notice(
             state,
             user,
             f"{audience}Тема: {title}.\n{part}Задач на занятие: {request.lesson_count}. "
-            f"Задач на ДЗ: {request.homework_count}.\nПодтвердите параметры занятия."
+            f"Задач на ДЗ: {request.homework_count}.\n{preferences}Подтвердите параметры занятия."
             + confirmation,
             buttons=(("Подтвердить", "/confirm"),),
             transient=True,
@@ -1217,7 +1364,15 @@ class Orchestrator:
             del state.sessions[str(user)]
             await self._invite(unit, teacher, pupil)
         elif session.step == "lesson_topic":
-            self._set_lesson_topic(session, text)
+            if isinstance(self.topics, TopicMenu):
+                topics = tuple(topic.strip() for topic in text.split(";") if topic.strip())
+                if uploads or not topics or len(text.strip()) > 200:
+                    raise ValueError("topic")
+                part = int(values["part"]) if "part" in values else None
+                resolution = await resolve_lesson_topics(self.topics, topics, (), part, None)
+                self._apply_topic_resolution(session, resolution)
+            else:
+                self._set_lesson_topic(session, text)
             self._lesson_preview(state, user, session)
         elif session.step == "lesson_pupil":
             self._apply_lesson_intent(state, session, TeacherIntent(action="lesson", pupil=text))
@@ -1239,13 +1394,24 @@ class Orchestrator:
             )
         ):
             request = self._lesson_request(session)
+            if isinstance(self.topics, TopicMenu) and not values.get("catalog_topic"):
+                topics = tuple(topic.strip() for topic in request.topic.split(";") if topic.strip())
+                resolution = await resolve_lesson_topics(
+                    self.topics, topics, (), request.exam_part, None
+                )
+                self._apply_topic_resolution(session, resolution)
+                self._lesson_preview(state, user, session)
+                return
             enqueue(
                 state,
                 user,
                 AgentAction.BUILD_LESSON,
                 student_id=values.get("pupil", ""),
                 topic=request.topic,
+                topic_label=request.topic_label,
                 exam_part=request.exam_part,
+                varied=request.varied,
+                prefer_harder=request.prefer_harder,
                 lesson_count=request.lesson_count,
                 homework_count=request.homework_count,
             )

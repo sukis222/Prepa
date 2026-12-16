@@ -5,16 +5,51 @@ import base64
 import hashlib
 import random
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass, replace
-from itertools import zip_longest
+from itertools import chain, zip_longest
 from pathlib import Path
 from typing import Literal, Protocol
 
 from prepa.documents.latex import LatexDocuments, escape_text
 from prepa.schemas.tutoring import StoredFile, TaskCard, ToolRequest, ToolResult
+from prepa.task_bank.search import words
 
 ExamPart = Literal[1, 2]
 EXAM_PART_TITLES: dict[ExamPart, str] = {1: "Первая часть ЕГЭ", 2: "Вторая часть ЕГЭ"}
+THERMODYNAMICS = "2-thermal"
+THERMODYNAMICS_TITLE = "Термодинамика"
+THERMODYNAMIC_NUMBERS = (8, 23, 24)
+THERMODYNAMIC_SUBTOPICS = ("2.6", *(f"2.{number}" for number in range(8, 14)))
+# Associations based on the chapter headings and numbered tasks in knowledge/README.md.
+CHAPTER_EXAM_NUMBERS: dict[str, tuple[int, ...]] = {
+    "1": (1, 2, 3, 4, 5, 6, 22, 26),
+    "2": (7, 8, 9, 10, 23, 24),
+    "3": (11, 12, 14, 15, 21, 25),
+    "4": (13,),
+    "6": (16, 17),
+    "7": (19, 20),
+}
+_RUSSIAN_ENDING = re.compile(
+    r"^([а-я]{3,}?)(?:иями|ями|ами|ого|ему|ому|ыми|ими|ией|ием|иях|"
+    r"ая|яя|ое|ее|ые|ие|ий|ый|ой|ую|юю|ей|ом|ем|ам|ям|ах|ях|"
+    r"ов|ев|ия|ию|ии|а|я|ы|и|е|у|ю)$"
+)
+
+
+def topic_terms(text: str) -> tuple[str, ...]:
+    """Normalize common Russian noun and adjective forms in catalog labels."""
+    tokens = words(text)
+    if tokens and tokens[0] in ("тема", "тему", "темы", "теме", "темам"):
+        tokens.pop(0)
+    return tuple(
+        match[1] if (match := _RUSSIAN_ENDING.fullmatch(token)) else token for token in tokens
+    )
+
+
+def exam_topic_number(query: str) -> int | None:
+    match = re.fullmatch(r"(?:егэ|задание|№)\s*(\d{1,2})", query.casefold().strip())
+    return int(match[1]) if match else None
 
 
 def full_exam_part(topic: str) -> ExamPart | None:
@@ -26,6 +61,20 @@ def full_exam_part(topic: str) -> ExamPart | None:
 
 def exam_numbers(part: ExamPart) -> range:
     return range(1, 21) if part == 1 else range(21, 27)
+
+
+def _task_code(path: Path) -> str:
+    return path.stem.removeprefix("task-").replace("-", ".")
+
+
+def _code_matches(code: str, prefix: str) -> bool:
+    return code == prefix or code.startswith(prefix + ".")
+
+
+def _exam_bank_number(path: Path) -> int | None:
+    if path.parent.name == "fipi-physics" and (match := re.fullmatch(r"task-(\d{2})", path.stem)):
+        return int(match[1])
+    return None
 
 
 @dataclass(frozen=True)
@@ -90,54 +139,80 @@ class LocalCatalog:
         return result
 
     def candidates(self, query: str, exam_part: int | None = None) -> tuple[Card, ...]:
+        return self._read_cards(self._paths(query, exam_part))
+
+    def _paths(
+        self, query: str, exam_part: int | None, *, include_chapter_exam: bool = False
+    ) -> list[Path]:
         query = query.casefold().strip()
         aliases = {
-            "гидравлика": "давлен",
-            "гидромеханика": "жидкост",
-            "гидростатика": "жидкост",
-            "кинематика": "движен",
-            "термодинамика": "термодинамик",
+            "гидравлик": "давлен",
+            "гидромеханик": "жидкост",
+            "гидростатик": "жидкост",
+            "кинематик": "движен",
+            "термодинамик": "термодинамик",
         }
-        words = re.findall(r"[а-яёa-z0-9.]+", aliases.get(query, query))
+        terms = set(topic_terms(query))
+        alias = aliases.get(next(iter(terms)), "") if len(terms) == 1 else ""
+        literal_words = re.findall(r"[а-яёa-z0-9.]+", query)
+
+        def matches(title: str) -> bool:
+            title = title.casefold()
+            return bool(terms) and (
+                bool(alias and alias in title)
+                or terms <= set(topic_terms(title))
+                or all(word in title for word in literal_words)
+            )
+
         entries = self.topics()
-        exam = re.fullmatch(r"(?:егэ|задание|№)\s*(\d{1,2})", query)
-        if exam_part is not None:
-            paths = []
-            for title, path in entries:
-                number = re.fullmatch(r"task-(\d{2})", path.stem)
-                if path.parent.name != "fipi-physics" or not number:
-                    continue
-                index = int(number[1])
-                if (1 if index <= 20 else 2) != exam_part:
-                    continue
-                if (
-                    (exam and index == int(exam[1]))
-                    or query == "егэ"
-                    or (not exam and all(word in title.casefold() for word in words))
-                ):
-                    paths.append(path)
-        elif exam:
-            target = self.root / "output/fipi-physics" / f"task-{int(exam[1]):02}.tex"
-            paths = [path for _, path in entries if path == target]
-        elif re.fullmatch(r"\d+(?:\.\d+)+", query):
+        exam = exam_topic_number(query)
+        if query == THERMODYNAMICS:
+            numbers = {
+                f"task-{number:02}"
+                for number in THERMODYNAMIC_NUMBERS
+                if exam_part in (None, 1 if number <= 20 else 2)
+            }
             paths = [
                 path
                 for _, path in entries
-                if path.parent.name == "topics"
-                and (
-                    path.stem.removeprefix("task-").replace("-", ".") == query
-                    or path.stem.removeprefix("task-").replace("-", ".").startswith(query + ".")
+                if (path.parent.name == "fipi-physics" and path.stem in numbers)
+                or (
+                    exam_part is None
+                    and path.parent.name == "topics"
+                    and any(
+                        _code_matches(_task_code(path), prefix)
+                        for prefix in THERMODYNAMIC_SUBTOPICS
+                    )
                 )
             ]
-        else:
+        elif exam_part is not None:
+            paths = []
+            for title, path in entries:
+                index = _exam_bank_number(path)
+                if index is None or (1 if index <= 20 else 2) != exam_part:
+                    continue
+                if (
+                    (exam is not None and index == exam)
+                    or query == "егэ"
+                    or (exam is None and matches(title))
+                ):
+                    paths.append(path)
+        elif exam is not None:
+            target = self.root / "output/fipi-physics" / f"task-{exam:02}.tex"
+            paths = [path for _, path in entries if path == target]
+        elif re.fullmatch(r"\d+(?:\.\d+)*", query):
+            chapter_numbers = CHAPTER_EXAM_NUMBERS.get(query, ()) if include_chapter_exam else ()
             paths = [
                 path
-                for title, path in entries
-                if words and all(word in title.casefold() for word in words)
+                for _, path in entries
+                if (path.parent.name == "topics" and _code_matches(_task_code(path), query))
+                or _exam_bank_number(path) in chapter_numbers
             ]
+        else:
+            paths = [path for title, path in entries if matches(title)]
         if not paths:
             raise ValueError("Тема не найдена в ручном каталоге. /topics — доступные темы и коды.")
-        return self._read_cards(paths)
+        return paths
 
     def exam_variant(self, part: ExamPart, request_id: str) -> tuple[Card, ...]:
         paths = {path for _, path in self.topics()}
@@ -184,29 +259,72 @@ class LocalCatalog:
         return tuple(cards.values())
 
     def lesson_candidates(self, topic: str, exam_part: int | None) -> tuple[Card, ...]:
-        queries = tuple(dict.fromkeys(value.strip() for value in topic.split(";") if value.strip()))
+        groups = [self._read_cards(paths) for paths in self._lesson_paths(topic, exam_part)]
+        return _unique_cards(_interleave(groups))
+
+    def _lesson_paths(
+        self, topic: str, exam_part: int | None, *, include_chapter_exam: bool = False
+    ) -> list[list[Path]]:
+        queries = dict.fromkeys(value.strip() for value in topic.split(";") if value.strip())
         if not queries:
             raise ValueError("Укажите тему или часть ЕГЭ.")
         groups = []
         for query in queries:
             try:
-                cards = self.candidates(query, exam_part)
+                groups.append(
+                    self._paths(query, exam_part, include_chapter_exam=include_chapter_exam)
+                )
             except ValueError:
                 raise ValueError(f"В выбранном разделе банка не найдена тема «{query}».") from None
-            groups.append(cards)
-        selected: list[Card] = []
-        ids: set[str] = set()
-        statements: set[str] = set()
-        for group in zip_longest(*groups):
-            for card in group:
-                if card is None:
-                    continue
-                statement = " ".join(card.statement.split())
-                if card.id not in ids and statement not in statements:
-                    selected.append(card)
-                    ids.add(card.id)
-                    statements.add(statement)
-        return tuple(selected)
+        return groups
+
+    def varied_lesson_candidates(
+        self, topic: str, exam_part: int | None, request_id: str, prefer_harder: bool
+    ) -> tuple[Card, ...]:
+        paths = dict.fromkeys(
+            chain.from_iterable(self._lesson_paths(topic, exam_part, include_chapter_exam=True))
+        )
+        regular: dict[str, list[Card]] = {}
+        advanced: list[list[Card]] = []
+        for path in paths:
+            cards = list(self._read_cards([path]))
+            if (number := _exam_bank_number(path)) is not None:
+                cards = [replace(card, exam_number=number) for card in cards]
+                if number >= 21:
+                    advanced.append(cards)
+                else:
+                    regular[path.stem] = cards
+            else:
+                subtopic = ".".join(_task_code(path).split(".")[:2])
+                regular.setdefault(subtopic, []).extend(cards)
+
+        rng = random.Random(request_id)
+        regular_groups = list(regular.values())
+        for group in chain(regular_groups, advanced):
+            rng.shuffle(group)
+        rng.shuffle(regular_groups)
+        rng.shuffle(advanced)
+        # Round-robin within each pool. With a difficulty preference, alternate the pools too.
+        if prefer_harder:
+            return _unique_cards(_interleave((_interleave(advanced), _interleave(regular_groups))))
+        return _unique_cards(_interleave(_interleave((advanced, regular_groups))))
+
+
+def _interleave[T](groups: Iterable[Iterable[T]]) -> Iterable[T]:
+    return (value for values in zip_longest(*groups) for value in values if value is not None)
+
+
+def _unique_cards(cards: Iterable[Card]) -> tuple[Card, ...]:
+    selected: list[Card] = []
+    ids: set[str] = set()
+    statements: set[str] = set()
+    for card in cards:
+        statement = " ".join(card.statement.split())
+        if card.id not in ids and statement not in statements:
+            selected.append(card)
+            ids.add(card.id)
+            statements.add(statement)
+    return tuple(selected)
 
 
 class Renderer(Protocol):
@@ -342,9 +460,18 @@ class LessonBuilder:
                 raise ValueError("Указаны разные части ЕГЭ.")
             lesson = await asyncio.to_thread(self.catalog.exam_variant, part, request.request_id)
             return await self._render(request, lesson, ())
-        candidates = await asyncio.to_thread(
-            self.catalog.lesson_candidates, request.topic, request.exam_part
-        )
+        if request.varied or request.prefer_harder:
+            candidates = await asyncio.to_thread(
+                self.catalog.varied_lesson_candidates,
+                request.topic,
+                request.exam_part,
+                request.request_id,
+                request.prefer_harder,
+            )
+        else:
+            candidates = await asyncio.to_thread(
+                self.catalog.lesson_candidates, request.topic, request.exam_part
+            )
         count = request.lesson_count + request.homework_count
         if len(candidates) < count:
             raise ValueError(
@@ -358,7 +485,9 @@ class LessonBuilder:
     async def _render(
         self, request: ToolRequest, lesson: tuple[Card, ...], homework: tuple[Card, ...]
     ) -> ToolResult:
-        files = await self.renderer.render(request.request_id, request.topic, lesson, homework)
+        files = await self.renderer.render(
+            request.request_id, request.topic_label or request.topic, lesson, homework
+        )
         return ToolResult(
             text=f"Занятие: {len(lesson)} задач. ДЗ: {len(homework)} задач. "
             "Подбор из ручной базы без контекста ученика; решения — только преподавателю.",

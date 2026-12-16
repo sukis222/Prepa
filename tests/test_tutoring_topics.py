@@ -2,8 +2,8 @@ from pathlib import Path
 
 import pytest
 
-from prepa.tutoring.catalog import LocalCatalog
-from prepa.tutoring.topics import TopicMenu
+from prepa.tutoring.catalog import THERMODYNAMIC_SUBTOPICS, THERMODYNAMICS, LocalCatalog
+from prepa.tutoring.topics import TopicMenu, match_lesson_options
 
 
 def test_real_catalog_has_section_and_ege_navigation():
@@ -84,3 +84,69 @@ def test_incomplete_exam_part_keeps_individual_number_available(tmp_path):
 
     assert menu.view()[1] == (("Задания ЕГЭ", "/topics ege 0"),)
     assert menu.selection("ege-21") == "ЕГЭ 21"
+    assert not menu.has_full_exam(2)
+
+
+def test_lesson_resolution_uses_available_chapters_and_inflected_names():
+    catalog = LocalCatalog(Path(__file__).resolve().parents[1])
+    menu = TopicMenu.from_catalog(catalog)
+    assert menu.has_full_exam(1) and menu.has_full_exam(2)
+    assert menu.lesson_chapters()["2"] == "Молекулярная физика и термодинамика"
+    thermal = menu.lesson_options(("2",), None)
+    assert "3.9" not in thermal and "2.13" not in thermal
+    assert thermal["2"] == "Молекулярная физика и термодинамика"
+    assert match_lesson_options("по термодинамике", thermal) == (THERMODYNAMICS,)
+    assert match_lesson_options("по первому закону термодинамики", thermal) == ("2.11.4",)
+    assert match_lesson_options("по квантовой термодинамике", thermal) == ()
+    first = menu.lesson_options(("2",), 1)
+    assert set(first) == {"ЕГЭ 7", "ЕГЭ 8", "ЕГЭ 9", "ЕГЭ 10"}
+    assert match_lesson_options("термодинамики", first) == ("ЕГЭ 8",)
+    assert match_lesson_options("первый закон термодинамики", first) == ()
+    assert match_lesson_options("задание 23", first) == ()
+    assert match_lesson_options("задание 23", menu.lesson_exam_options(None)) == ("ЕГЭ 23",)
+    second = menu.lesson_options(("2",), 2)
+    assert set(second) == {"ЕГЭ 23", "ЕГЭ 24", THERMODYNAMICS}
+    assert match_lesson_options("по термодинамике", second) == (THERMODYNAMICS,)
+    assert not menu.lesson_options(("4",), 2)
+    assert catalog.candidates("термодинамики", 1) == catalog.candidates("ЕГЭ 8", 1)
+    assert catalog.candidates("по термодинамике", 1) == catalog.candidates("ЕГЭ 8", 1)
+    assert {" ".join(card.statement.split()) for card in catalog.candidates("2.11")} < {
+        " ".join(card.statement.split()) for card in catalog.candidates("2")
+    }
+
+
+def test_varied_thermodynamics_interleaves_subtopics_and_part_two():
+    catalog = LocalCatalog(Path(__file__).resolve().parents[1])
+    standard = catalog.varied_lesson_candidates(THERMODYNAMICS, None, "draft-a", False)[:13]
+    harder = catalog.varied_lesson_candidates(THERMODYNAMICS, None, "draft-a", True)[:13]
+    assert harder == catalog.varied_lesson_candidates(THERMODYNAMICS, None, "draft-a", True)[:13]
+    assert harder != catalog.varied_lesson_candidates(THERMODYNAMICS, None, "draft-b", True)[:13]
+    assert len({card.id for card in harder}) == 13
+    assert len({" ".join(card.statement.split()) for card in harder}) == 13
+    assert {card.exam_number for card in standard} == {None, 8, 23, 24}
+    covered = []
+    selected_ids = {card.id for card in standard}
+    for subtopic in THERMODYNAMIC_SUBTOPICS[:-1]:
+        covered.append(selected_ids.intersection(card.id for card in catalog.candidates(subtopic)))
+    assert sum(map(bool, covered)) >= 3
+    assert sum(card.exam_number in (23, 24) for card in harder) > sum(
+        card.exam_number in (23, 24) for card in standard
+    )
+    assert {
+        card.exam_number
+        for card in catalog.varied_lesson_candidates(THERMODYNAMICS, 1, "draft-a", True)
+    } == {8}
+    assert {
+        card.exam_number
+        for card in catalog.varied_lesson_candidates(THERMODYNAMICS, 2, "draft-a", True)
+    } == {23, 24}
+    all_molecular_physics = catalog.varied_lesson_candidates("2", None, "draft-a", True)
+    assert {card.exam_number for card in all_molecular_physics} == {
+        None,
+        7,
+        8,
+        9,
+        10,
+        23,
+        24,
+    }
